@@ -6,8 +6,8 @@
   <meta name="description" content="Shelloop terminal step sequencer and playable synthesizer demo and setup guide.">
   <title>Shelloop — terminal synth + sequencer</title>
   <style>
-    :root{color-scheme:dark;--bg:#070b12;--panel:#0e1622;--panel2:#111d2b;--text:#e6edf3;--muted:#93a4b8;--line:#233247;--accent:#59b7ff;--accent2:#82e0c4;--warn:#f3c969}
-    *{box-sizing:border-box} body{margin:0;background:linear-gradient(180deg,#070b12,#0a111b 60%,#070b12);color:var(--text);font:16px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+    :root{color-scheme:dark;--bg:#0e1116;--panel:#171b22;--panel2:#1c222b;--text:#e6e8ec;--muted:#8a929e;--line:#2a303a;--accent:#4fb6c4;--accent2:#e8532a;--warn:#f3c969}
+    *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
     a{color:var(--accent)} .wrap{max-width:1060px;margin:auto;padding:44px 22px 70px}
     header{padding:34px 0 24px}.tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:5px 10px;color:var(--accent2);font-size:13px;letter-spacing:.04em}
     h1{font-size:clamp(42px,8vw,78px);line-height:.95;margin:18px 0 16px;letter-spacing:-.045em} h2{margin-top:42px;font-size:28px} h3{margin-top:26px}
@@ -18,7 +18,45 @@
     code{font-family:Consolas,ui-monospace,SFMono-Regular,monospace}.copy{float:right;border:1px solid var(--line);background:#101b28;color:var(--text);border-radius:7px;padding:5px 9px;cursor:pointer}
     .keys{display:grid;grid-template-columns:150px 1fr;gap:7px 14px}.keys code{color:var(--accent2)} .note{color:var(--muted);font-size:14px}.warn{border-left:3px solid var(--warn);padding-left:14px;color:#d8d1b4}
     footer{margin-top:52px;padding-top:20px;border-top:1px solid var(--line);color:var(--muted);font-size:14px}
-  </style>
+  /* Circuit Drift Labs shared palette and navigation. No remote resources. */
+:root {
+  --cdl-background: #0E1116;
+  --cdl-panel: #171B22;
+  --cdl-border: #2A303A;
+  --cdl-primary: #E8532A;
+  --cdl-secondary: #4FB6C4;
+  --cdl-text: #E6E8EC;
+  --cdl-muted: #8A929E;
+  --cdl-success: #7BC96F;
+  --cdl-warning: #F2C14E;
+  --cdl-font: Inter, "Space Grotesk", system-ui, sans-serif;
+}
+.cdl-home-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  max-width: 100%;
+  padding: .5rem .75rem;
+  border: 1px solid var(--cdl-border);
+  border-radius: 4px;
+  background: var(--cdl-panel);
+  color: var(--cdl-text);
+  font: 600 .875rem/1.4 var(--cdl-font);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.cdl-home-link svg, .cdl-home-link img {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+}
+.cdl-home-link:hover { color: var(--cdl-secondary); }
+.cdl-home-link:focus-visible { outline: 3px solid var(--cdl-secondary); outline-offset: 3px; }
+.cdl-footer { margin-block: 1.5rem; }
+@media (forced-colors: active) {
+  .cdl-home-link { border: 1px solid LinkText; color: LinkText; }
+}
+</style>
 </head>
 <body>
 <main class="wrap">
@@ -113,7 +151,15 @@ cargo build --release --features realtime-audio,midi,terminal-ui
   </section>
 
   <footer>
+    <a class="cdl-home-link" href="https://djshellshoxxx.github.io/circuitdriftlabs/" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true" focusable="false" width="32" height="32" viewBox="0 0 48 48" fill="none">
+<rect x="2" y="2" width="44" height="44" rx="5" fill="#0B1119" stroke="#35485C"/>
+<path d="M8 30h8l5-15 7 21 5-12h7" stroke="#607A96" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="9" cy="30" r="2" fill="#A8B2BC"/><circle cx="40" cy="24" r="2" fill="#A8B2BC"/>
+<path d="M2 13 13 2" stroke="#27394D" stroke-width="2"/>
+</svg><span>Circuit Drift Labs</span></a>
+    <p>
     Shelloop is currently beta-stage software. Automated Windows/Linux/macOS CI checks compile, test, lint, and build the runtime; physical audio-interface, MIDI-controller, latency, and motherboard-speaker behavior still require real hardware testing.
+    </p>
   </footer>
 </main>
 <script>

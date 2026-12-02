@@ -1,0 +1,38 @@
+/* Circuit Drift Labs shared palette and navigation. No remote resources. */
+:root {
+  --cdl-background: #0E1116;
+  --cdl-panel: #171B22;
+  --cdl-border: #2A303A;
+  --cdl-primary: #E8532A;
+  --cdl-secondary: #4FB6C4;
+  --cdl-text: #E6E8EC;
+  --cdl-muted: #8A929E;
+  --cdl-success: #7BC96F;
+  --cdl-warning: #F2C14E;
+  --cdl-font: Inter, "Space Grotesk", system-ui, sans-serif;
+}
+.cdl-home-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  max-width: 100%;
+  padding: .5rem .75rem;
+  border: 1px solid var(--cdl-border);
+  border-radius: 4px;
+  background: var(--cdl-panel);
+  color: var(--cdl-text);
+  font: 600 .875rem/1.4 var(--cdl-font);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.cdl-home-link svg, .cdl-home-link img {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+}
+.cdl-home-link:hover { color: var(--cdl-secondary); }
+.cdl-home-link:focus-visible { outline: 3px solid var(--cdl-secondary); outline-offset: 3px; }
+.cdl-footer { margin-block: 1.5rem; }
+@media (forced-colors: active) {
+  .cdl-home-link { border: 1px solid LinkText; color: LinkText; }
+}
