@@ -5,8 +5,9 @@ use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::events::{
     clap_event_header, clap_event_midi, clap_event_note, clap_event_param_value,
     clap_event_transport, clap_input_events, clap_output_events, CLAP_CORE_EVENT_SPACE_ID,
-    CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
-    CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_IS_PLAYING,
+    CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_EVENT_PARAM_VALUE, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_IS_PLAYING,
 };
 use clap_sys::ext::audio_ports::{
     clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS,
@@ -30,11 +31,70 @@ use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::CLAP_VERSION;
 use shelloop_clap::clap_entry;
 use shelloop_clap::params::ParamId;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 
 const SAMPLE_RATE: f64 = 48_000.0;
 const BLOCK: usize = 512;
+
+struct AudioAllocationProbe;
+
+thread_local! {
+    static AUDIO_HEAP_OPERATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn count_audio_heap_operation() {
+    let _ = AUDIO_HEAP_OPERATIONS.try_with(|count| {
+        if let Some(operations) = count.get() {
+            count.set(Some(operations + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for AudioAllocationProbe {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_audio_heap_operation();
+        System.alloc(layout)
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count_audio_heap_operation();
+        System.alloc_zeroed(layout)
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count_audio_heap_operation();
+        System.realloc(pointer, layout, size)
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        count_audio_heap_operation();
+        System.dealloc(pointer, layout);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: AudioAllocationProbe = AudioAllocationProbe;
+
+/// Measure only the actual CLAP callback on this test's audio thread, with
+/// host-owned event/output allocations outside the measured interval.
+fn audio_callback<T>(callback: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AUDIO_HEAP_OPERATIONS.with(|count| count.set(None));
+        }
+    }
+    AUDIO_HEAP_OPERATIONS.with(|count| count.set(Some(0)));
+    let reset = Reset;
+    let result = callback();
+    let operations = AUDIO_HEAP_OPERATIONS.with(Cell::get).unwrap();
+    drop(reset);
+    assert_eq!(operations, 0, "the CLAP callback must not allocate or free");
+    result
+}
 
 // ---------------------------------------------------------------------------
 // Fake host
@@ -91,20 +151,34 @@ fn header(type_: u16, size: usize, time: u32) -> clap_event_header {
 }
 
 fn note(type_: u16, time: u32, key: i16, velocity: f64) -> Event {
+    addressed_note(type_, time, (0, 0, key, -1), velocity)
+}
+
+/// CLAP note address: (port, channel, key, note_id), with -1 as wildcard.
+fn addressed_note(
+    type_: u16,
+    time: u32,
+    (port_index, channel, key, note_id): (i16, i16, i16, i32),
+    velocity: f64,
+) -> Event {
     Event::Note(clap_event_note {
         header: header(type_, size_of::<clap_event_note>(), time),
-        note_id: -1,
-        port_index: 0,
-        channel: 0,
+        note_id,
+        port_index,
+        channel,
         key,
         velocity,
     })
 }
 
 fn midi(time: u32, data: [u8; 3]) -> Event {
+    midi_on_port(time, data, 0)
+}
+
+fn midi_on_port(time: u32, data: [u8; 3], port_index: u16) -> Event {
     Event::Midi(clap_event_midi {
         header: header(CLAP_EVENT_MIDI, size_of::<clap_event_midi>(), time),
-        port_index: 0,
+        port_index,
         data,
     })
 }
@@ -259,7 +333,8 @@ impl Instance {
             in_events: &in_events,
             out_events: &out_events,
         };
-        let status = unsafe { (*self.plugin).process.unwrap()(self.plugin, &process) };
+        let status =
+            audio_callback(|| unsafe { (*self.plugin).process.unwrap()(self.plugin, &process) });
         assert_eq!(status, CLAP_PROCESS_CONTINUE);
         self.steady_time += BLOCK as i64;
         [left, right]
@@ -300,6 +375,30 @@ fn peak(samples: &[f32]) -> f32 {
     samples.iter().fold(0.0_f32, |max, s| max.max(s.abs()))
 }
 
+fn assert_same_audio(actual: &[f32], expected: &[f32], context: &str) {
+    assert_eq!(actual.len(), expected.len());
+    assert!(actual
+        .iter()
+        .chain(expected)
+        .all(|sample| sample.is_finite()));
+    let difference = actual
+        .iter()
+        .zip(expected)
+        .map(|(actual, expected)| (actual - expected).abs())
+        .fold(0.0_f32, f32::max);
+    assert_eq!(difference, 0.0, "{context}");
+}
+
+fn immediate_release_instance(sequencer: bool) -> Instance {
+    let instance = Instance::new();
+    instance.flush(vec![
+        param(0, ParamId::AmpRelease, 0.0),
+        param(0, ParamId::Sequencer, if sequencer { 1.0 } else { 0.0 }),
+    ]);
+    instance.activate();
+    instance
+}
+
 fn with_entry(test: impl FnOnce()) {
     unsafe {
         assert!(clap_entry.init.unwrap()(c"/tmp/shelloop.clap".as_ptr()));
@@ -311,6 +410,12 @@ fn with_entry(test: impl FnOnce()) {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+#[should_panic(expected = "the CLAP callback must not allocate or free")]
+fn audio_allocation_probe_detects_heap_work() {
+    audio_callback(|| drop(std::hint::black_box(Box::new(42))));
+}
 
 #[test]
 fn entry_exposes_one_descriptor() {
@@ -481,6 +586,556 @@ fn note_on_is_sample_accurate_and_note_off_decays() {
 }
 
 #[test]
+fn clap_note_id_mismatch_does_not_release_or_choke_the_held_note() {
+    with_entry(|| {
+        let mut instance = Instance::new();
+        instance.flush(vec![param(0, ParamId::AmpRelease, 0.0)]);
+        instance.activate();
+        let [held, _] = instance.process(
+            vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 60, 41), 1.0)],
+            None,
+        );
+        assert!(peak(&held) > 0.01);
+
+        for event_type in [CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_CHOKE] {
+            let [still_held, _] = instance.process(
+                vec![addressed_note(event_type, 127, (0, 0, 60, 42), 0.0)],
+                None,
+            );
+            assert!(peak(&still_held[..127]) > 0.01);
+            assert!(
+                peak(&still_held[127..]) > 0.01,
+                "event type {event_type} for another note ID must be ignored"
+            );
+        }
+
+        // A matching ID remains releasable when the other address fields
+        // are wildcards, as the CLAP note addressing contract permits.
+        let [released, _] = instance.process(
+            vec![addressed_note(
+                CLAP_EVENT_NOTE_OFF,
+                127,
+                (-1, -1, -1, 41),
+                0.0,
+            )],
+            None,
+        );
+        assert!(peak(&released[..127]) > 0.01);
+        assert!(released[127..].iter().all(|sample| *sample == 0.0));
+    });
+}
+
+#[test]
+fn note_events_on_an_unknown_port_do_not_play_or_release_notes() {
+    with_entry(|| {
+        for use_midi in [false, true] {
+            let event_on = |port| {
+                if use_midi {
+                    midi_on_port(0, [0x90, 60, 127], port)
+                } else {
+                    addressed_note(CLAP_EVENT_NOTE_ON, 0, (port as i16, 0, 60, -1), 1.0)
+                }
+            };
+            let event_off = |port| {
+                if use_midi {
+                    midi_on_port(127, [0x80, 60, 0], port)
+                } else {
+                    addressed_note(CLAP_EVENT_NOTE_OFF, 127, (port as i16, 0, 60, -1), 0.0)
+                }
+            };
+            let mut instance = Instance::new();
+            instance.flush(vec![param(0, ParamId::AmpRelease, 0.0)]);
+            instance.activate();
+            let [invalid_on, _] = instance.process(vec![event_on(1)], None);
+            assert!(
+                invalid_on.iter().all(|sample| *sample == 0.0),
+                "the only input port is zero (MIDI={use_midi})"
+            );
+            let [held, _] = instance.process(vec![event_on(0)], None);
+            assert!(peak(&held) > 0.01);
+            let [invalid_off, _] = instance.process(vec![event_off(1)], None);
+            assert!(peak(&invalid_off[127..]) > 0.01);
+            let wrong_port_panic = if use_midi {
+                midi_on_port(127, [0xB0, 120, 0], 1)
+            } else {
+                addressed_note(CLAP_EVENT_NOTE_CHOKE, 127, (1, -1, -1, -1), 0.0)
+            };
+            let [invalid_panic, _] = instance.process(vec![wrong_port_panic], None);
+            assert!(peak(&invalid_panic[127..]) > 0.01);
+
+            let valid_off = if use_midi {
+                event_off(0)
+            } else {
+                addressed_note(CLAP_EVENT_NOTE_OFF, 127, (-1, 0, 60, -1), 0.0)
+            };
+            let [released, _] = instance.process(vec![valid_off], None);
+            assert!(peak(&released[..127]) > 0.01);
+            assert!(released[127..].iter().all(|sample| *sample == 0.0));
+        }
+    });
+}
+
+#[test]
+fn specific_clap_choke_ignores_sustain_and_preserves_other_sustained_notes() {
+    with_entry(|| {
+        let mut reference = Instance::new();
+        let mut instance = Instance::new();
+        for plugin in [&mut reference, &mut instance] {
+            plugin.flush(vec![param(0, ParamId::AmpRelease, 0.0)]);
+            plugin.activate();
+        }
+        reference.process(
+            vec![
+                midi(0, [0xB0, 64, 127]),
+                addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 64, 42), 1.0),
+            ],
+            None,
+        );
+        instance.process(
+            vec![
+                midi(0, [0xB0, 64, 127]),
+                addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 60, 41), 1.0),
+                addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 64, 42), 1.0),
+            ],
+            None,
+        );
+        let [expected, _] = reference.process(
+            vec![addressed_note(CLAP_EVENT_NOTE_OFF, 0, (0, 0, 64, 42), 0.0)],
+            None,
+        );
+        let [actual, _] = instance.process(
+            vec![
+                addressed_note(CLAP_EVENT_NOTE_OFF, 0, (0, 0, 64, 42), 0.0),
+                addressed_note(CLAP_EVENT_NOTE_CHOKE, 127, (0, 0, 60, 41), 0.0),
+            ],
+            None,
+        );
+        assert!(
+            peak(&expected[127..]) > 0.01,
+            "the other note stays sustained"
+        );
+        let difference = actual[127..]
+            .iter()
+            .zip(&expected[127..])
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0_f32, f32::max);
+        assert_eq!(
+            difference, 0.0,
+            "choke must stop only its target immediately"
+        );
+        let [released, _] = instance.process(vec![midi(0, [0xB0, 64, 0])], None);
+        assert!(released.iter().all(|sample| *sample == 0.0));
+    });
+}
+
+#[test]
+fn overlapping_native_note_ids_keep_independent_voices() {
+    with_entry(|| {
+        let mut reference = immediate_release_instance(false);
+        let mut instance = immediate_release_instance(false);
+        // Different channels provide a reference for the same two voices
+        // without relying on the same-key note-ID matching under test.
+        let [expected, _] = reference.process(
+            vec![
+                addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 60, 41), 0.3),
+                addressed_note(CLAP_EVENT_NOTE_ON, 127, (0, 1, 60, 42), 0.7),
+            ],
+            None,
+        );
+        let [actual, _] = instance.process(
+            vec![
+                addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 60, 41), 0.3),
+                addressed_note(CLAP_EVENT_NOTE_ON, 127, (0, 0, 60, 42), 0.7),
+            ],
+            None,
+        );
+        assert_same_audio(
+            &actual,
+            &expected,
+            "distinct IDs must overlap at the same key",
+        );
+        for (id, reference_channel) in [(41, 0), (42, 1)] {
+            let [expected, _] = reference.process(
+                vec![addressed_note(
+                    CLAP_EVENT_NOTE_OFF,
+                    127,
+                    (0, reference_channel, 60, id),
+                    0.0,
+                )],
+                None,
+            );
+            let [actual, _] = instance.process(
+                vec![addressed_note(
+                    CLAP_EVENT_NOTE_OFF,
+                    127,
+                    (0, 0, 60, id),
+                    0.0,
+                )],
+                None,
+            );
+            assert_same_audio(&actual, &expected, "off releases only its note ID");
+        }
+    });
+}
+
+#[test]
+fn stale_note_ids_cannot_release_or_choke_a_stolen_voice_slot() {
+    with_entry(|| {
+        let mut reference = immediate_release_instance(false);
+        let mut instance = immediate_release_instance(false);
+        for plugin in [&mut reference, &mut instance] {
+            let mut notes: Vec<_> = (0..16)
+                .map(|index| {
+                    addressed_note(
+                        CLAP_EVENT_NOTE_ON,
+                        0,
+                        (0, 0, 48 + index, 100 + i32::from(index)),
+                        0.05,
+                    )
+                })
+                .collect();
+            // The seventeenth held note steals the oldest slot, reusing its
+            // pitch but receiving a distinct host ID and voice generation.
+            notes.push(addressed_note(
+                CLAP_EVENT_NOTE_ON,
+                127,
+                (0, 0, 48, 200),
+                0.07,
+            ));
+            plugin.process(notes, None);
+        }
+        for event_type in [CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_CHOKE] {
+            let [expected, _] = reference.process(Vec::new(), None);
+            let [actual, _] = instance.process(
+                vec![addressed_note(event_type, 127, (0, 0, 48, 100), 0.0)],
+                None,
+            );
+            assert_same_audio(
+                &actual,
+                &expected,
+                "stale ID must not affect the reused slot",
+            );
+        }
+        for plugin in [&mut reference, &mut instance] {
+            plugin.process(
+                vec![addressed_note(
+                    CLAP_EVENT_NOTE_OFF,
+                    127,
+                    (0, 0, 48, 200),
+                    0.0,
+                )],
+                None,
+            );
+        }
+        let [expected, _] = reference.process(Vec::new(), None);
+        let [actual, _] = instance.process(Vec::new(), None);
+        assert_same_audio(&actual, &expected, "the replacement ID remains releasable");
+        let [silent, _] = instance.process(
+            vec![addressed_note(
+                CLAP_EVENT_NOTE_OFF,
+                0,
+                (-1, -1, -1, -1),
+                0.0,
+            )],
+            None,
+        );
+        assert!(silent.iter().all(|sample| *sample == 0.0));
+    });
+}
+
+#[test]
+fn specific_clap_choke_stops_an_already_released_tail() {
+    with_entry(|| {
+        let mut instance = Instance::new();
+        instance.activate();
+        instance.process(
+            vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 60, 41), 1.0)],
+            None,
+        );
+        let [released, _] = instance.process(
+            vec![
+                addressed_note(CLAP_EVENT_NOTE_OFF, 0, (0, 0, 60, 41), 0.0),
+                addressed_note(CLAP_EVENT_NOTE_CHOKE, 127, (0, 0, 60, 41), 0.0),
+            ],
+            None,
+        );
+        assert!(
+            peak(&released[..127]) > 0.01,
+            "the 250 ms release is still audible"
+        );
+        assert!(
+            released[127..].iter().all(|sample| *sample == 0.0),
+            "an address remains valid during the release tail"
+        );
+    });
+}
+
+#[test]
+fn native_zero_velocity_is_not_a_midi_note_off() {
+    with_entry(|| {
+        let mut reference = immediate_release_instance(false);
+        let mut instance = immediate_release_instance(false);
+        for plugin in [&mut reference, &mut instance] {
+            plugin.process(
+                vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 60, 41), 0.5)],
+                None,
+            );
+        }
+        let [expected, _] = reference.process(Vec::new(), None);
+        let [actual, _] = instance.process(
+            vec![
+                addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 60, 42), 0.0),
+                addressed_note(CLAP_EVENT_NOTE_OFF, 127, (0, 0, 60, 42), 0.0),
+            ],
+            None,
+        );
+        assert_same_audio(
+            &actual,
+            &expected,
+            "a silent native note has its own lifetime",
+        );
+    });
+}
+
+#[test]
+fn native_note_addresses_require_exact_on_fields_and_valid_wildcards() {
+    with_entry(|| {
+        let mut reference = immediate_release_instance(false);
+        let mut instance = immediate_release_instance(false);
+        for address in [(-1, 2, 60, 41), (0, -1, 60, 41), (0, 2, -1, 41)] {
+            let [silent, _] = instance.process(
+                vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, address, 0.5)],
+                None,
+            );
+            assert!(silent.iter().all(|sample| *sample == 0.0));
+            reference.process(Vec::new(), None);
+        }
+        for plugin in [&mut reference, &mut instance] {
+            plugin.process(
+                vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 2, 60, 41), 0.5)],
+                None,
+            );
+        }
+        for address in [
+            (-2, 2, 60, 41),
+            (0, -2, 60, 41),
+            (0, 2, -2, 41),
+            (0, 2, 60, -2),
+            (0, 3, 60, 41),
+            (0, 2, 61, 41),
+        ] {
+            let [expected, _] = reference.process(Vec::new(), None);
+            let [actual, _] = instance.process(
+                vec![addressed_note(CLAP_EVENT_NOTE_CHOKE, 127, address, 0.0)],
+                None,
+            );
+            assert_same_audio(
+                &actual,
+                &expected,
+                "all specified address fields must match",
+            );
+        }
+        let [released, _] = instance.process(
+            vec![addressed_note(
+                CLAP_EVENT_NOTE_CHOKE,
+                127,
+                (-1, -1, -1, 41),
+                0.0,
+            )],
+            None,
+        );
+        assert!(peak(&released[..127]) > 0.01);
+        assert!(released[127..].iter().all(|sample| *sample == 0.0));
+    });
+}
+
+#[test]
+fn all_wildcard_choke_preserves_the_existing_plugin_wide_panic() {
+    with_entry(|| {
+        let mut instance = immediate_release_instance(true);
+        let playing = transport(true, 0.0, 120.0);
+        instance.process(
+            vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 0, 60, 41), 0.5)],
+            Some(&playing),
+        );
+        let playing = transport(true, BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+        let [silent, _] = instance.process(
+            vec![addressed_note(
+                CLAP_EVENT_NOTE_CHOKE,
+                127,
+                (-1, -1, -1, -1),
+                0.0,
+            )],
+            Some(&playing),
+        );
+        assert!(peak(&silent[..127]) > 0.01);
+        assert!(silent[127..].iter().all(|sample| *sample == 0.0));
+    });
+}
+
+#[test]
+fn sequencer_release_preserves_a_same_key_host_voice() {
+    with_entry(|| {
+        let mut reference = immediate_release_instance(false);
+        let mut instance = immediate_release_instance(true);
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        // The bundled pattern's first note is channel1/key36, velocity0.9,
+        // ending at frame4200. Its next note is not until frame12000.
+        for block in 0..10 {
+            let host_note = || {
+                if block == 0 {
+                    vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 1, 36, 41), 0.3)]
+                } else {
+                    Vec::new()
+                }
+            };
+            expected = reference.process(host_note(), None)[0].clone();
+            let playing = transport(true, block as f64 * BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+            actual = instance.process(host_note(), Some(&playing))[0].clone();
+        }
+        assert!(peak(&expected) > 0.01);
+        assert_same_audio(
+            &actual,
+            &expected,
+            "sequencer note-off must preserve the host's voice",
+        );
+        let [silent, _] = instance.process(
+            vec![addressed_note(
+                CLAP_EVENT_NOTE_OFF,
+                127,
+                (0, 1, 36, 41),
+                0.0,
+            )],
+            None,
+        );
+        assert!(silent[127..].iter().all(|sample| *sample == 0.0));
+    });
+}
+
+#[test]
+fn host_release_preserves_a_same_key_sequencer_voice() {
+    with_entry(|| {
+        let mut reference = immediate_release_instance(true);
+        let mut instance = immediate_release_instance(true);
+        for block in 0..2 {
+            let playing = transport(true, block as f64 * BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+            reference.process(Vec::new(), Some(&playing));
+            let host_note = if block == 1 {
+                vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 1, 36, 41), 0.3)]
+            } else {
+                Vec::new()
+            };
+            instance.process(host_note, Some(&playing));
+        }
+        let playing = transport(true, 2.0 * BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+        let [expected, _] = reference.process(Vec::new(), Some(&playing));
+        let [actual, _] = instance.process(
+            vec![addressed_note(
+                CLAP_EVENT_NOTE_OFF,
+                127,
+                (0, 1, 36, 41),
+                0.0,
+            )],
+            Some(&playing),
+        );
+        assert!(peak(&expected[127..]) > 0.01);
+        assert_same_audio(
+            &actual[127..],
+            &expected[127..],
+            "host note-off must preserve the sequencer's voice",
+        );
+    });
+}
+
+#[test]
+fn sequencer_cancellation_preserves_a_same_key_host_voice() {
+    with_entry(|| {
+        for disable_parameter in [false, true] {
+            let mut reference = immediate_release_instance(false);
+            let mut instance = immediate_release_instance(true);
+            let playing = transport(true, 0.0, 120.0);
+            reference.process(
+                vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 1, 36, 41), 0.3)],
+                None,
+            );
+            instance.process(
+                vec![addressed_note(CLAP_EVENT_NOTE_ON, 0, (0, 1, 36, 41), 0.3)],
+                Some(&playing),
+            );
+            let [expected, _] = reference.process(Vec::new(), None);
+            let playing = transport(true, BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+            let (events, transport) = if disable_parameter {
+                (vec![param(127, ParamId::Sequencer, 0.0)], Some(&playing))
+            } else {
+                (Vec::new(), None)
+            };
+            let [actual, _] = instance.process(events, transport);
+            let from = if disable_parameter { 127 } else { 0 };
+            assert_same_audio(
+                &actual[from..],
+                &expected[from..],
+                "canceling pending sequencer notes must preserve the host voice",
+            );
+        }
+    });
+}
+
+#[test]
+fn stolen_sequencer_note_off_cannot_release_its_host_replacement() {
+    with_entry(|| {
+        let mut reference = immediate_release_instance(false);
+        let mut instance = immediate_release_instance(true);
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        for block in 0..10 {
+            let host_notes = || {
+                if block != 1 {
+                    return Vec::new();
+                }
+                let mut notes: Vec<_> = (0..15)
+                    .map(|index| {
+                        addressed_note(
+                            CLAP_EVENT_NOTE_ON,
+                            0,
+                            (0, 0, 48 + index, 100 + i32::from(index)),
+                            0.01,
+                        )
+                    })
+                    .collect();
+                // Reuse the sequencer's oldest slot and key before its
+                // pending release at frame4200. The host note must survive.
+                notes.push(addressed_note(
+                    CLAP_EVENT_NOTE_ON,
+                    127,
+                    (0, 1, 36, 200),
+                    0.5,
+                ));
+                notes
+            };
+            expected = reference.process(host_notes(), None)[0].clone();
+            let playing = transport(true, block as f64 * BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+            actual = instance.process(host_notes(), Some(&playing))[0].clone();
+        }
+        assert!(actual
+            .iter()
+            .chain(&expected)
+            .all(|sample| sample.is_finite()));
+        let difference = actual
+            .iter()
+            .zip(&expected)
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0_f32, f32::max);
+        // The reference's otherwise identical voices occupy a different
+        // slot order, allowing ordinary f32 summation roundoff only.
+        assert!(
+            difference <= 1e-6,
+            "stale sequencer release changed the host voice: {difference}"
+        );
+    });
+}
+
+#[test]
 fn midi_dialect_and_param_automation_work_in_process() {
     with_entry(|| {
         let mut instance = Instance::new();
@@ -515,6 +1170,220 @@ fn midi_dialect_and_param_automation_work_in_process() {
         );
         let [after_panic, _] = instance.process(Vec::new(), None);
         assert!(after_panic.iter().all(|s| *s == 0.0));
+    });
+}
+
+#[test]
+fn attack_automation_precedes_same_frame_clap_and_midi_note_on() {
+    with_entry(|| {
+        for time in [0, 127] {
+            for use_midi in [false, true] {
+                let note_on = || {
+                    if use_midi {
+                        midi(time, [0x90, 60, 127])
+                    } else {
+                        note(CLAP_EVENT_NOTE_ON, time, 60, 1.0)
+                    }
+                };
+                let mut reference = Instance::new();
+                reference.flush(vec![param(0, ParamId::AmpAttack, 1.0)]);
+                reference.activate();
+                let [expected, _] = reference.process(vec![note_on()], None);
+
+                let mut automated = Instance::new();
+                automated.activate();
+                let [actual, _] =
+                    automated.process(vec![param(time, ParamId::AmpAttack, 1.0), note_on()], None);
+                assert!(expected[..time as usize].iter().all(|s| *s == 0.0));
+                assert!(peak(&expected[time as usize..]) > 0.0);
+                let difference = actual
+                    .iter()
+                    .zip(&expected)
+                    .map(|(actual, expected)| (actual - expected).abs())
+                    .fold(0.0_f32, f32::max);
+                assert_eq!(
+                    difference, 0.0,
+                    "attack automation must reach the following note (time={time}, MIDI={use_midi})"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn release_automation_precedes_same_frame_clap_and_midi_note_off() {
+    with_entry(|| {
+        for time in [0, 127] {
+            for dialect in 0..3 {
+                let mut instance = Instance::new();
+                instance.activate();
+                let note_on = if dialect == 0 {
+                    note(CLAP_EVENT_NOTE_ON, 0, 60, 1.0)
+                } else {
+                    midi(0, [0x90, 60, 127])
+                };
+                let [held, _] = instance.process(vec![note_on], None);
+                assert!(peak(&held) > 0.01);
+                let note_off = match dialect {
+                    0 => note(CLAP_EVENT_NOTE_OFF, time, 60, 0.0),
+                    1 => midi(time, [0x80, 60, 0]),
+                    _ => midi(time, [0x90, 60, 0]),
+                };
+                let [released, _] =
+                    instance.process(vec![param(time, ParamId::AmpRelease, 0.0), note_off], None);
+                assert!(
+                    released[time as usize..].iter().all(|s| *s == 0.0),
+                    "zero release must silence at note-off (time={time}, dialect={dialect})"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn release_automation_precedes_same_frame_sustain_release() {
+    with_entry(|| {
+        let mut instance = Instance::new();
+        instance.activate();
+        instance.process(
+            vec![midi(0, [0xB0, 64, 127]), midi(0, [0x90, 60, 127])],
+            None,
+        );
+        let [sustained, _] = instance.process(vec![midi(0, [0x80, 60, 0])], None);
+        assert!(peak(&sustained) > 0.01);
+        let [released, _] = instance.process(
+            vec![
+                param(127, ParamId::AmpRelease, 0.0),
+                midi(127, [0xB0, 64, 0]),
+            ],
+            None,
+        );
+        assert!(peak(&released[..127]) > 0.01);
+        assert!(released[127..].iter().all(|s| *s == 0.0));
+    });
+}
+
+#[test]
+fn later_release_automation_preserves_an_already_started_release() {
+    with_entry(|| {
+        let mut reference = Instance::new();
+        let mut automated = Instance::new();
+        for instance in [&mut reference, &mut automated] {
+            instance.activate();
+            instance.process(vec![note(CLAP_EVENT_NOTE_ON, 0, 60, 1.0)], None);
+        }
+        let [expected, _] = reference.process(vec![note(CLAP_EVENT_NOTE_OFF, 127, 60, 0.0)], None);
+        let [actual, _] = automated.process(
+            vec![
+                note(CLAP_EVENT_NOTE_OFF, 127, 60, 0.0),
+                param(127, ParamId::AmpRelease, 0.0),
+            ],
+            None,
+        );
+        assert!(peak(&actual[127..]) > 0.01);
+        assert_eq!(actual, expected, "host event order must be preserved");
+    });
+}
+
+#[test]
+fn release_automation_precedes_sequencer_disable() {
+    with_entry(|| {
+        let mut instance = Instance::new();
+        instance.flush(vec![param(0, ParamId::Sequencer, 1.0)]);
+        instance.activate();
+        let playing = transport(true, 0.0, 120.0);
+        let [held, _] = instance.process(Vec::new(), Some(&playing));
+        assert!(peak(&held) > 0.01);
+        let playing = transport(true, BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+        let [released, _] = instance.process(
+            vec![
+                param(127, ParamId::AmpRelease, 0.0),
+                param(127, ParamId::Sequencer, 0.0),
+            ],
+            Some(&playing),
+        );
+        assert!(peak(&released[..127]) > 0.01);
+        assert!(released[127..].iter().all(|s| *s == 0.0));
+    });
+}
+
+#[test]
+fn flushed_patch_applies_before_releasing_sequencer() {
+    with_entry(|| {
+        let mut instance = Instance::new();
+        instance.flush(vec![param(0, ParamId::Sequencer, 1.0)]);
+        instance.activate();
+        let playing = transport(true, 0.0, 120.0);
+        let [held, _] = instance.process(Vec::new(), Some(&playing));
+        assert!(peak(&held) > 0.01);
+        instance.flush(vec![
+            param(0, ParamId::AmpRelease, 0.0),
+            param(0, ParamId::Sequencer, 0.0),
+        ]);
+        let playing = transport(true, BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+        let [released, _] = instance.process(Vec::new(), Some(&playing));
+        assert!(released.iter().all(|s| *s == 0.0));
+    });
+}
+
+#[test]
+fn flushed_release_applies_before_stop_processing() {
+    with_entry(|| {
+        let mut instance = Instance::new();
+        instance.flush(vec![param(0, ParamId::Sequencer, 1.0)]);
+        instance.activate();
+        let playing = transport(true, 0.0, 120.0);
+        let [held, _] = instance.process(Vec::new(), Some(&playing));
+        assert!(peak(&held) > 0.01);
+
+        instance.flush(vec![param(0, ParamId::AmpRelease, 0.0)]);
+        audio_callback(|| unsafe {
+            (*instance.plugin).stop_processing.unwrap()(instance.plugin);
+        });
+        assert!(audio_callback(|| unsafe {
+            (*instance.plugin).start_processing.unwrap()(instance.plugin)
+        }));
+
+        let stopped = transport(false, BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+        let [released, _] = instance.process(Vec::new(), Some(&stopped));
+        assert!(
+            released.iter().all(|sample| *sample == 0.0),
+            "a flush before stop_processing must set the release used at that stop"
+        );
+    });
+}
+
+#[test]
+fn later_flush_preserves_the_release_started_by_stop_processing() {
+    with_entry(|| {
+        let mut reference = Instance::new();
+        let mut automated = Instance::new();
+        for instance in [&mut reference, &mut automated] {
+            instance.flush(vec![param(0, ParamId::Sequencer, 1.0)]);
+            instance.activate();
+            let playing = transport(true, 0.0, 120.0);
+            let [held, _] = instance.process(Vec::new(), Some(&playing));
+            assert!(peak(&held) > 0.01);
+            audio_callback(|| unsafe {
+                (*instance.plugin).stop_processing.unwrap()(instance.plugin);
+            });
+        }
+
+        automated.flush(vec![param(0, ParamId::AmpRelease, 0.0)]);
+        for instance in [&reference, &automated] {
+            assert!(audio_callback(|| unsafe {
+                (*instance.plugin).start_processing.unwrap()(instance.plugin)
+            }));
+        }
+        let stopped = transport(false, BLOCK as f64 / SAMPLE_RATE * 2.0, 120.0);
+        let [expected, _] = reference.process(Vec::new(), Some(&stopped));
+        let [actual, _] = automated.process(Vec::new(), Some(&stopped));
+        assert!(peak(&expected) > 0.01);
+        assert_same_audio(
+            &actual,
+            &expected,
+            "a flush after stop_processing must preserve the release already started",
+        );
     });
 }
 

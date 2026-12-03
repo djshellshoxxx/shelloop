@@ -101,3 +101,47 @@ fn panic_invalidates_every_active_voice_and_clears_sustain() {
     assert!(!voices.sustain(3));
     assert!(ids.into_iter().all(|id| !voices.is_active(id)));
 }
+
+#[test]
+fn targeted_release_selects_a_generation_and_ignores_reused_slots() {
+    let mut voices = VoiceAllocator::new(2).unwrap();
+    let first = voices.note_on(0, 60, 1.0).unwrap();
+    let second = voices.note_on(0, 60, 0.5).unwrap();
+    assert_eq!(voices.note_off_id(second), Some(second));
+    assert!(voices.is_active(first));
+    assert!(!voices.is_active(second));
+
+    let replacement = voices.note_on(0, 60, 0.75).unwrap();
+    assert_eq!(replacement.slot, second.slot);
+    assert_ne!(replacement.generation, second.generation);
+    for stale in [
+        second,
+        VoiceId {
+            slot: u16::MAX,
+            generation: 1,
+        },
+    ] {
+        assert_eq!(voices.note_off_id(stale), None);
+        assert!(!voices.choke_voice(stale));
+    }
+    assert!(voices.is_active(first));
+    assert!(voices.is_active(replacement));
+}
+
+#[test]
+fn targeted_choke_preserves_the_pedal_and_other_sustained_notes() {
+    let mut voices = VoiceAllocator::new(2).unwrap();
+    let first = voices.note_on(2, 60, 1.0).unwrap();
+    let second = voices.note_on(2, 64, 0.5).unwrap();
+    voices.set_sustain(2, true);
+    assert_eq!(voices.note_off_id(first), None);
+    assert_eq!(voices.note_off_id(second), None);
+
+    assert!(voices.choke_voice(first));
+    assert!(!voices.is_active(first));
+    assert!(voices.is_active(second));
+    assert!(voices.voice(second).unwrap().sustained);
+    assert!(voices.sustain(2));
+    assert_eq!(voices.release_sustain(2), 1);
+    assert!(!voices.is_active(second));
+}

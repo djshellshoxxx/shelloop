@@ -134,6 +134,18 @@ impl VoiceAllocator {
             .map(|(index, _)| index)?;
 
         let id = self.voices[slot].id;
+        self.note_off_id(id)
+    }
+
+    /// Release exactly this voice generation, respecting its channel's
+    /// sustain pedal. Stolen, inactive and already released IDs are ignored.
+    pub fn note_off_id(&mut self, id: VoiceId) -> Option<VoiceId> {
+        let voice = self.voice(id)?;
+        if !voice.active || !voice.key_held {
+            return None;
+        }
+        let channel = voice.channel;
+        let slot = usize::from(id.slot);
         self.voices[slot].key_held = false;
         if self.sustain[channel as usize] {
             self.voices[slot].sustained = true;
@@ -142,6 +154,17 @@ impl VoiceAllocator {
             self.deactivate(slot);
             Some(id)
         }
+    }
+
+    /// Retire one generation without changing sustain or any other voice.
+    /// Inactive generations are accepted so their DSP release tail can be
+    /// choked; an ID belonging to a reused slot is always rejected.
+    pub fn choke_voice(&mut self, id: VoiceId) -> bool {
+        if self.voice(id).is_none() {
+            return false;
+        }
+        self.deactivate(usize::from(id.slot));
+        true
     }
 
     pub fn set_sustain(&mut self, channel: u8, enabled: bool) {

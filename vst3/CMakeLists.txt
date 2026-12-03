@@ -27,10 +27,19 @@ set(CLAP_WRAPPER_DOWNLOAD_DEPENDENCIES TRUE CACHE BOOL "" FORCE)
 set(CLAP_WRAPPER_DONT_ADD_TARGETS TRUE CACHE BOOL "" FORCE)
 
 include(FetchContent)
+set(wrapper_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/clap-wrapper-v0.9.1-event-queues.patch")
+# Include the patch digest in the population command so changes invalidate its
+# stamp. Unexpected or older partial patches then require a clean checkout.
+file(SHA256 "${wrapper_patch}" wrapper_patch_revision)
 FetchContent_Declare(clap-wrapper
   GIT_REPOSITORY https://github.com/free-audio/clap-wrapper.git
   GIT_TAG v0.9.1
-  GIT_SHALLOW TRUE)
+  GIT_SHALLOW TRUE
+  PATCH_COMMAND "${CMAKE_COMMAND}"
+    "-DWRAPPER_SOURCE_DIR=<SOURCE_DIR>"
+    "-DPATCH_FILE=${wrapper_patch}"
+    "-DPATCH_REVISION=${wrapper_patch_revision}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/patches/apply.cmake")
 FetchContent_MakeAvailable(clap-wrapper)
 
 # clap-wrapper adds -Werror to its own compile options. Its vendored sources
@@ -76,12 +85,19 @@ target_add_vst3_wrapper(
   TARGET shelloop_vst3
   OUTPUT_NAME "SHELLOOP"
   SUPPORTS_ALL_NOTE_EXPRESSIONS FALSE)
+if(TARGET shelloop_vst3-clap-wrapper-vst3-lib)
+  # The synth does not implement note expressions or emit note-end metadata.
+  target_compile_definitions(shelloop_vst3-clap-wrapper-vst3-lib PRIVATE
+    CLAP_WRAPPER_DISABLE_NOTE_EXPRESSIONS=1)
+endif()
 
 if(WIN32)
   # Native libraries a Rust static library needs on Windows, plus an explicit
   # export so the wrapper finds `clap_entry` in its own module.
+  # Rust's address-wait primitives need Synchronization.lib at the final link:
+  # https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-waitonaddress
   target_link_libraries(shelloop_vst3 PRIVATE
-    "${RUST_STATICLIB}" ws2_32 userenv ntdll bcrypt advapi32 kernel32 shell32 ole32 oleaut32 dbghelp)
+    "${RUST_STATICLIB}" ws2_32 userenv ntdll bcrypt advapi32 kernel32 shell32 ole32 oleaut32 dbghelp synchronization)
   target_link_options(shelloop_vst3 PRIVATE "/EXPORT:clap_entry,DATA" "/INCLUDE:clap_entry")
 elseif(APPLE)
   # Mach-O uses force_load rather than ELF whole-archive/export-dynamic-symbol.
@@ -95,4 +111,9 @@ else()
   target_link_libraries(shelloop_vst3 PRIVATE
     -Wl,--whole-archive "${RUST_STATICLIB}" -Wl,--no-whole-archive pthread dl m)
   target_link_options(shelloop_vst3 PRIVATE "-Wl,--export-dynamic-symbol=clap_entry")
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
 endif()

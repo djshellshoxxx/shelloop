@@ -67,3 +67,46 @@ fn repeated_fractional_tempo_changes_preserve_phase_to_sample_precision() {
         assert_eq!(boundary, clock.frame_at_beat(beat.ceil()));
     }
 }
+
+#[test]
+fn restarting_a_retimed_sequencer_matches_a_fresh_grid_at_the_current_tempo() {
+    let step = PatternStep {
+        note: 60,
+        velocity: 1.0,
+        gate: 0.5,
+        probability: 1.0,
+        ratchets: 1,
+        microtiming_frames: 0,
+    };
+    let pattern = Pattern::new("restart", 1, 0.0, 0, vec![Some(step), None]).unwrap();
+    for bpm in [60.0, 180.0, 233.1] {
+        for use_retime in [false, true] {
+            let mut sequencer = LiveSequencer::new(48_000, 120.0, 4, 1, pattern.clone()).unwrap();
+            let mut commands = Vec::with_capacity(LiveSequencer::MAX_COMMANDS_PER_FRAME);
+            for _ in 0..3_501 {
+                sequencer.fill_commands(&mut commands);
+            }
+            if use_retime {
+                sequencer.retime(bpm, sequencer.position_frame()).unwrap();
+            } else {
+                sequencer.set_tempo(bpm).unwrap();
+            }
+            sequencer.set_playing(false);
+            sequencer.restart();
+            let mut fresh = LiveSequencer::new(48_000, bpm, 4, 1, pattern.clone()).unwrap();
+            let mut expected = Vec::with_capacity(LiveSequencer::MAX_COMMANDS_PER_FRAME);
+            assert_eq!(sequencer.position_frame(), 0);
+            assert!(sequencer.is_playing());
+            assert_eq!(sequencer.beat_index(), Some(0));
+            assert_eq!(sequencer.frames_per_step(), fresh.frames_per_step());
+            for frame in 0..24_001 {
+                sequencer.fill_commands(&mut commands);
+                fresh.fill_commands(&mut expected);
+                assert_eq!(
+                    commands, expected,
+                    "restart differs at frame {frame}, tempo {bpm}, retime={use_retime}"
+                );
+            }
+        }
+    }
+}

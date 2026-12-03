@@ -12,11 +12,11 @@
 //!   `start_processing` and `stop_processing` (audio thread). CLAP never runs
 //!   these concurrently, which is what makes the unsynchronised access sound.
 //! - `params.flush` and `state.load` never touch the audio state; they write
-//!   the atomics and raise `params_dirty`, which `process` picks up at the
-//!   start of the next block.
+//!   the atomics and raise `params_dirty`, which the audio thread picks up
+//!   at the start of `process` or before releasing notes in `stop_processing`.
 
 use crate::params::{ParamId, ParamStore, PARAMS, PARAM_COUNT};
-use crate::processor::{HostEvent, Processor};
+use crate::processor::{HostEvent, NoteAction, NoteAddress, Processor};
 use crate::sequencer::TransportInfo;
 use crate::state;
 use crate::{BUNDLED_PATTERN_JSON, PLUGIN_ID};
@@ -360,6 +360,9 @@ unsafe extern "C" fn plugin_stop_processing(plugin: *const clap_plugin) {
         if let Some(plugin) = unsafe { plugin_from(plugin) } {
             // SAFETY: stop_processing runs on the audio thread, exclusive with process.
             if let Some(processor) = unsafe { plugin.processor() } {
+                if plugin.params_dirty.swap(false, Ordering::AcqRel) {
+                    processor.sync_params(plugin.params.snapshot());
+                }
                 processor.release_sequencer();
             }
         }
@@ -430,12 +433,31 @@ unsafe fn read_transport(transport: *const clap_event_transport) -> Option<Trans
     })
 }
 
-/// Decode one core event into a [`HostEvent`].
+/// Internal decoded event, retaining native note addresses without changing
+/// the public HostEvent compatibility constructors.
+enum DecodedEvent {
+    Host(HostEvent),
+    Note {
+        action: NoteAction,
+        address: NoteAddress,
+    },
+}
+
+impl DecodedEvent {
+    fn apply(self, processor: &mut Processor, store: &ParamStore) {
+        match self {
+            Self::Host(event) => processor.handle(event, store),
+            Self::Note { action, address } => processor.handle_note(action, address),
+        }
+    }
+}
+
+/// Decode one core event, preserving the full native CLAP note address.
 ///
 /// # Safety
 /// `header` must be null or point to a valid event whose `size` covers the
 /// whole event, as CLAP requires.
-unsafe fn decode_event(header: *const clap_event_header) -> Option<HostEvent> {
+unsafe fn decode_event(header: *const clap_event_header) -> Option<DecodedEvent> {
     // SAFETY: guaranteed by the caller.
     let event = unsafe { header.as_ref() }?;
     if event.space_id != CLAP_CORE_EVENT_SPACE_ID {
@@ -449,36 +471,32 @@ unsafe fn decode_event(header: *const clap_event_header) -> Option<HostEvent> {
             if size >= size_of::<clap_event_note>() =>
         {
             let note = unsafe { &*header.cast::<clap_event_note>() };
-            Some(match event.type_ {
-                CLAP_EVENT_NOTE_ON => HostEvent::NoteOn {
-                    channel: note.channel,
-                    key: note.key,
-                    velocity: note.velocity,
-                },
-                CLAP_EVENT_NOTE_OFF => HostEvent::NoteOff {
-                    channel: note.channel,
-                    key: note.key,
-                },
-                _ => HostEvent::Choke {
-                    channel: note.channel,
-                    key: note.key,
-                },
-            })
+            let address = NoteAddress::new(note.port_index, note.channel, note.key, note.note_id)?;
+            let action = match event.type_ {
+                CLAP_EVENT_NOTE_ON => NoteAction::On(note.velocity),
+                CLAP_EVENT_NOTE_OFF => NoteAction::Off,
+                _ => NoteAction::Choke,
+            };
+            Some(DecodedEvent::Note { action, address })
         }
         CLAP_EVENT_MIDI if size >= size_of::<clap_event_midi>() => {
             let midi = unsafe { &*header.cast::<clap_event_midi>() };
-            Some(HostEvent::Midi(midi.data))
+            // This applies to channel-wide messages as well as notes: an
+            // unknown port must not send sustain, all-off or modulation.
+            (midi.port_index == 0).then_some(DecodedEvent::Host(HostEvent::Midi(midi.data)))
         }
         CLAP_EVENT_PARAM_VALUE if size >= size_of::<clap_event_param_value>() => {
             let param = unsafe { &*header.cast::<clap_event_param_value>() };
-            Some(HostEvent::ParamValue {
+            Some(DecodedEvent::Host(HostEvent::ParamValue {
                 id: param.param_id,
                 value: param.value,
-            })
+            }))
         }
         CLAP_EVENT_TRANSPORT if size >= size_of::<clap_event_transport>() => {
             let transport = header.cast::<clap_event_transport>();
-            Some(HostEvent::Transport(unsafe { read_transport(transport) }))
+            Some(DecodedEvent::Host(HostEvent::Transport(unsafe {
+                read_transport(transport)
+            })))
         }
         _ => None,
     }
@@ -514,7 +532,7 @@ impl InputEvents {
         unsafe { self.get(index).as_ref() }.map(|header| header.time)
     }
 
-    fn decode(&self, index: u32) -> Option<HostEvent> {
+    fn decode(&self, index: u32) -> Option<DecodedEvent> {
         // SAFETY: event pointers returned by the host are valid or null.
         unsafe { decode_event(self.get(index)) }
     }
@@ -608,7 +626,7 @@ unsafe extern "C" fn plugin_process(
             // Apply every event due at or before this frame.
             while next < count && events.time(next).is_none_or(|t| t as usize <= frame) {
                 if let Some(event) = events.decode(next) {
-                    processor.handle(event, &plugin.params);
+                    event.apply(processor, &plugin.params);
                 }
                 next += 1;
             }
@@ -630,7 +648,7 @@ unsafe extern "C" fn plugin_process(
         // Events stamped at or past the block end still take effect.
         while next < count {
             if let Some(event) = events.decode(next) {
-                processor.handle(event, &plugin.params);
+                event.apply(processor, &plugin.params);
             }
             next += 1;
         }
@@ -782,7 +800,9 @@ unsafe extern "C" fn params_flush(
         let events = InputEvents(in_events);
         let mut changed = false;
         for index in 0..events.len() {
-            if let Some(HostEvent::ParamValue { id, value }) = events.decode(index) {
+            if let Some(DecodedEvent::Host(HostEvent::ParamValue { id, value })) =
+                events.decode(index)
+            {
                 let Some(id) = ParamId::from_raw(id) else {
                     continue;
                 };

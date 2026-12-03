@@ -65,7 +65,7 @@ pub fn quantize_notes(pattern: &Pattern, scale: Scale) -> Result<Pattern, String
 /// note would leave MIDI 0..=127.
 pub fn transpose_pattern(pattern: &Pattern, semitones: i32) -> Result<Pattern, String> {
     let shift = |note: u8| -> Result<u8, String> {
-        let moved = i32::from(note) + semitones;
+        let moved = i64::from(note) + i64::from(semitones);
         u8::try_from(moved)
             .ok()
             .filter(|value| *value <= 127)
@@ -146,12 +146,13 @@ pub fn apply_arp(
         ));
     }
     let mut next = pattern.clone();
-    for index in start..len {
-        let offset = index - start;
-        next.steps[index] = offset
+    for (offset, step) in next.steps[start..].iter_mut().enumerate() {
+        *step = offset
             .is_multiple_of(rate)
             .then(|| new_step(arpeggio.note_at(offset / rate)));
     }
+    next.chords.retain(|chord| usize::from(chord.step) < start);
+    next.ratios.retain(|ratio| usize::from(ratio.step) < start);
     prune(&mut next);
     next.validate()?;
     Ok(next)
@@ -161,6 +162,7 @@ pub fn apply_arp(
 mod tests {
     use super::*;
     use crate::music::arp::ArpMode;
+    use crate::music::ratio::StepRatio;
     use crate::music::scale::ScaleKind;
     use crate::params::TrackParamId;
     use crate::pattern::{LockTarget, ParameterLock, StepLocks};
@@ -227,6 +229,69 @@ mod tests {
     }
 
     #[test]
+    fn arp_clears_overwritten_metadata_and_preserves_prefix_and_locks() {
+        let mut pattern = base(8);
+        for index in [0, 2, 3, 4] {
+            pattern = apply_chord(&pattern, index, &[48, 72, 76]).unwrap();
+            pattern.ratios.push(StepRatio {
+                step: index as u16,
+                play: 1,
+                of: 2,
+            });
+        }
+        pattern.locks = [0, 2, 3, 7]
+            .into_iter()
+            .map(|step| StepLocks {
+                step,
+                locks: vec![ParameterLock {
+                    target: LockTarget::Track(TrackParamId::Gain),
+                    value: 0.5,
+                }],
+            })
+            .collect();
+        pattern.validate().unwrap();
+        let before = pattern.clone();
+        let arp = Arpeggio::new(&[60, 64, 67], ArpMode::Up, 1, 0).unwrap();
+
+        let next = apply_arp(&pattern, 2, &arp, 2).unwrap();
+
+        let notes: Vec<Option<u8>> = next.steps.iter().map(|s| s.map(|s| s.note)).collect();
+        assert_eq!(
+            notes,
+            [
+                Some(48),
+                None,
+                Some(60),
+                None,
+                Some(64),
+                None,
+                Some(67),
+                None
+            ]
+        );
+        assert_eq!(next.chords.as_slice(), &before.chords[..1]);
+        assert_eq!(next.ratios.as_slice(), &before.ratios[..1]);
+        assert_eq!(next.locks, before.locks);
+        assert_eq!(pattern, before);
+    }
+
+    #[test]
+    fn arp_replaces_a_chord_containing_its_new_root_note() {
+        let pattern = apply_chord(&base(4), 2, &[48, 60, 64]).unwrap();
+        let before = pattern.clone();
+        let arp = Arpeggio::new(&[60, 64, 67], ArpMode::Up, 1, 0).unwrap();
+
+        let result = apply_arp(&pattern, 2, &arp, 1);
+
+        assert!(result.is_ok(), "old voicing must be replaced: {result:?}");
+        let next = result.unwrap();
+        assert_eq!(next.steps[2].unwrap().note, 60);
+        assert_eq!(next.steps[3].unwrap().note, 64);
+        assert!(next.chords.is_empty());
+        assert_eq!(pattern, before);
+    }
+
+    #[test]
     fn quantize_snaps_notes_and_chords() {
         let scale = Scale::new(0, ScaleKind::Major).unwrap();
         let mut pattern = base(4);
@@ -260,6 +325,18 @@ mod tests {
                 .note,
             114
         );
+    }
+
+    #[test]
+    fn transpose_extreme_integers_return_errors_without_changing_the_pattern() {
+        let mut pattern = apply_chord(&base(4), 0, &[60, 64, 67]).unwrap();
+        pattern.steps[2] = Some(new_step(127));
+        let before = pattern.clone();
+
+        for semitones in [i32::MIN, i32::MAX] {
+            assert!(transpose_pattern(&pattern, semitones).is_err());
+            assert_eq!(pattern, before);
+        }
     }
 
     #[test]
