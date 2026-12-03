@@ -111,6 +111,50 @@ impl RealtimeSynth {
         self.allocator.active_count()
     }
 
+    /// Start a note and return its generation-checked identity. Callers that
+    /// mix independent note sources can release it without matching by key.
+    pub fn start_note(
+        &mut self,
+        channel: u8,
+        note: u8,
+        velocity: f32,
+    ) -> Result<VoiceId, &'static str> {
+        let id = self.allocator.note_on(channel, note, velocity)?;
+        let slot = usize::from(id.slot);
+        self.voices[slot].note_on_with_phase(midi_note_hz(note), velocity, self.free_cycles);
+        self.voice_ids[slot] = Some(id);
+        Ok(id)
+    }
+
+    /// Release one voice through its envelope and channel sustain policy.
+    /// A stale ID cannot release a replacement voice in the same slot.
+    pub fn release_voice(&mut self, id: VoiceId) {
+        if let Some(id) = self.allocator.note_off_id(id) {
+            self.voices[usize::from(id.slot)].note_off();
+        }
+    }
+
+    /// Stop a voice immediately, including a sustained note or release tail,
+    /// without changing the pedal state or another voice's lifetime.
+    pub fn choke_voice(&mut self, id: VoiceId) {
+        let slot = usize::from(id.slot);
+        if self.voice_ids.get(slot) != Some(&Some(id)) {
+            return;
+        }
+        if self.allocator.choke_voice(id) {
+            self.voices[slot].force_stop();
+            self.voice_ids[slot] = None;
+        }
+    }
+
+    /// Whether this generation is still held, sustained or in its release
+    /// tail. Silent zero-velocity notes remain addressable until released.
+    pub fn voice_is_alive(&self, id: VoiceId) -> bool {
+        let slot = usize::from(id.slot);
+        self.voice_ids.get(slot) == Some(&Some(id))
+            && (self.allocator.is_active(id) || self.voices[slot].is_active())
+    }
+
     pub fn handle(&mut self, command: EngineCommand) {
         match command {
             EngineCommand::NoteOn {
@@ -118,15 +162,7 @@ impl RealtimeSynth {
                 note,
                 velocity,
             } => {
-                if let Ok(id) = self.allocator.note_on(channel, note, velocity) {
-                    let slot = usize::from(id.slot);
-                    self.voices[slot].note_on_with_phase(
-                        midi_note_hz(note),
-                        velocity,
-                        self.free_cycles,
-                    );
-                    self.voice_ids[slot] = Some(id);
-                }
+                let _ = self.start_note(channel, note, velocity);
             }
             EngineCommand::NoteOff { channel, note } => {
                 if let Some(id) = self.allocator.note_off(channel, note) {

@@ -2,12 +2,18 @@
 //! the parameter values the audio thread currently uses.
 //!
 //! Everything here is safe Rust. The FFI layer decodes raw CLAP events into
-//! [`HostEvent`]s and splits each block at event times; this module never
+//! [`HostEvent`]s or addressed note events and splits each block at event times;
+//! this module never
 //! allocates, locks or panics after [`Processor::new`].
+//! Host notes retain their address and voice generation in a fixed table,
+//! including during sustain and release tails. Sequencer releases carry
+//! their own generations, so the two sources cannot release each other's notes.
 
 use crate::params::{build_patch, ParamId, ParamStore, ParamValues, POLYPHONY};
 use crate::sequencer::{HostSequencer, TransportInfo};
-use shelloop::{protect_master, CompiledSynthPatch, EngineCommand, Pattern, RealtimeSynth};
+use shelloop::{
+    protect_master, CompiledSynthPatch, EngineCommand, Pattern, RealtimeSynth, VoiceId,
+};
 
 /// A host event decoded from the CLAP event list.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,6 +41,55 @@ pub enum HostEvent {
     Transport(Option<TransportInfo>),
 }
 
+/// Full CLAP input-note address. Only port zero exists; -1 is the sole
+/// wildcard. Kept separate from the public compatibility event variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoteAddress {
+    port: i16,
+    channel: i16,
+    key: i16,
+    note_id: i32,
+}
+
+impl NoteAddress {
+    pub(crate) fn new(port: i16, channel: i16, key: i16, note_id: i32) -> Option<Self> {
+        if !(-1..=0).contains(&port)
+            || !(-1..=15).contains(&channel)
+            || !(-1..=127).contains(&key)
+            || note_id < -1
+        {
+            return None;
+        }
+        Some(Self {
+            port,
+            channel,
+            key,
+            note_id,
+        })
+    }
+
+    fn matches(self, voice: Self) -> bool {
+        (self.port == -1 || self.port == voice.port)
+            && (self.channel == -1 || self.channel == voice.channel)
+            && (self.key == -1 || self.key == voice.key)
+            && (self.note_id == -1 || self.note_id == voice.note_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum NoteAction {
+    On(f64),
+    Off,
+    Choke,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HostVoice {
+    address: NoteAddress,
+    voice_id: VoiceId,
+    key_held: bool,
+}
+
 /// Master-volume smoothing time constant.
 const MASTER_SMOOTHING_SECS: f32 = 0.005;
 
@@ -45,8 +100,9 @@ pub struct Processor {
     sequencer: HostSequencer,
     values: ParamValues,
     patch_dirty: bool,
-    /// Host-held keys per MIDI channel (bit = key).
-    held: [u128; 16],
+    /// One address per actual synth slot. The generation protects entries
+    /// whose slot was subsequently stolen by another host or sequencer note.
+    host_voices: [Option<HostVoice>; POLYPHONY],
     master: f32,
     master_coeff: f32,
 }
@@ -68,7 +124,7 @@ impl Processor {
             sequencer,
             values,
             patch_dirty: false,
-            held: [0; 16],
+            host_voices: [None; POLYPHONY],
             master: values[ParamId::MasterVolume.index()] as f32,
             master_coeff: 1.0 - (-1.0 / (MASTER_SMOOTHING_SECS * rate)).exp(),
         })
@@ -86,18 +142,27 @@ impl Processor {
         &self.sequencer
     }
 
-    /// Adopt a full set of values (after a state load on the main thread).
+    /// Adopt values on the audio thread after a state load or parameter flush.
     pub fn sync_params(&mut self, values: ParamValues) {
         self.values = values;
         self.patch_dirty = true;
+        // Disabling the sequencer releases notes using the new envelope.
+        self.apply_pending_patch();
         let synth = &mut self.synth;
-        self.sequencer
-            .set_enabled(values[ParamId::Sequencer.index()] >= 0.5, &mut |command| {
-                synth.handle(command)
-            });
+        self.sequencer.set_enabled_tracked(
+            values[ParamId::Sequencer.index()] >= 0.5,
+            &mut |command, voice_id| sequencer_command(synth, command, voice_id),
+        );
     }
 
     pub fn handle(&mut self, event: HostEvent, store: &ParamStore) {
+        self.prune_finished_notes();
+        // Batch adjacent parameter changes, but commit them before the next
+        // note, sustain or transport event. ADSR timing is captured when a
+        // voice starts or releases, not when its first sample is rendered.
+        if !matches!(event, HostEvent::ParamValue { .. }) {
+            self.apply_pending_patch();
+        }
         match event {
             HostEvent::NoteOn {
                 channel,
@@ -112,54 +177,108 @@ impl Processor {
             }
             HostEvent::NoteOff { channel, key } => self.release_matching(channel, key),
             HostEvent::Choke { channel, key } => {
-                if channel < 0 && key < 0 {
+                if channel == -1 && key == -1 {
                     self.panic();
-                } else {
-                    // The engine has no per-voice hard stop; release instead.
-                    self.release_matching(channel, key);
+                } else if let Some(address) = NoteAddress::new(0, channel, key, -1) {
+                    self.choke_address(address);
                 }
             }
             HostEvent::Midi(data) => self.handle_midi(data),
             HostEvent::ParamValue { id, value } => self.set_param(id, value, store),
             HostEvent::Transport(info) => {
                 let synth = &mut self.synth;
-                self.sequencer
-                    .sync(info, &mut |command| synth.handle(command));
+                self.sequencer.sync_tracked(info, &mut |command, voice_id| {
+                    sequencer_command(synth, command, voice_id)
+                });
+            }
+        }
+    }
+
+    /// Native CLAP notes retain the complete address while the existing
+    /// public HostEvent constructors keep their key-based compatibility API.
+    pub(crate) fn handle_note(&mut self, action: NoteAction, address: NoteAddress) {
+        self.prune_finished_notes();
+        self.apply_pending_patch();
+        match action {
+            NoteAction::On(velocity) => {
+                if address.port == 0
+                    && address.channel >= 0
+                    && address.key >= 0
+                    && velocity.is_finite()
+                    && (0.0..=1.0).contains(&velocity)
+                {
+                    // A native zero-velocity note is a valid, silent voice;
+                    // only raw MIDI interprets zero velocity as note-off.
+                    self.start_host_note(address, velocity as f32);
+                }
+            }
+            NoteAction::Off => self.release_address(address),
+            NoteAction::Choke => {
+                if address.channel == -1 && address.key == -1 && address.note_id == -1 {
+                    // Preserve the plugin-wide panic for an explicit all-note
+                    // choke. An identified or otherwise scoped choke is local.
+                    self.panic();
+                } else {
+                    self.choke_address(address);
+                }
             }
         }
     }
 
     fn note_on(&mut self, channel: u8, key: u8, velocity: f32) {
-        let bit = 1u128 << key;
-        let held = &mut self.held[usize::from(channel)];
-        if *held & bit != 0 {
-            // Retrigger: release the previous voice so none is orphaned.
+        let address = NoteAddress {
+            port: 0,
+            channel: i16::from(channel),
+            key: i16::from(key),
+            note_id: -1,
+        };
+        // Preserve the MIDI/legacy key-retrigger policy. Native CLAP note
+        // events use start_host_note directly and can overlap at one key.
+        self.release_address(address);
+        self.start_host_note(address, velocity);
+    }
+
+    fn start_host_note(&mut self, address: NoteAddress, velocity: f32) {
+        if let Ok(voice_id) =
             self.synth
-                .handle(EngineCommand::NoteOff { channel, note: key });
+                .start_note(address.channel as u8, address.key as u8, velocity)
+        {
+            self.host_voices[usize::from(voice_id.slot)] = Some(HostVoice {
+                address,
+                voice_id,
+                key_held: true,
+            });
         }
-        *held |= bit;
-        self.synth.handle(EngineCommand::NoteOn {
-            channel,
-            note: key,
-            velocity,
-        });
     }
 
     fn release_matching(&mut self, channel: i16, key: i16) {
-        for ch in 0..16u8 {
-            if channel >= 0 && i16::from(ch) != channel {
-                continue;
+        if let Some(address) = NoteAddress::new(0, channel, key, -1) {
+            self.release_address(address);
+        }
+    }
+
+    fn release_address(&mut self, address: NoteAddress) {
+        for voice in self.host_voices.iter_mut().flatten() {
+            if voice.key_held && address.matches(voice.address) {
+                voice.key_held = false;
+                self.synth.release_voice(voice.voice_id);
             }
-            let mut held = self.held[usize::from(ch)];
-            if key >= 0 {
-                held &= exact_key(key).map_or(0, |key| 1u128 << key);
+        }
+    }
+
+    fn choke_address(&mut self, address: NoteAddress) {
+        for slot in &mut self.host_voices {
+            if let Some(voice) = slot.filter(|voice| address.matches(voice.address)) {
+                self.synth.choke_voice(voice.voice_id);
+                *slot = None;
             }
-            while held != 0 {
-                let note = held.trailing_zeros() as u8;
-                held &= !(1u128 << note);
-                self.held[usize::from(ch)] &= !(1u128 << note);
-                self.synth
-                    .handle(EngineCommand::NoteOff { channel: ch, note });
+        }
+    }
+
+    fn prune_finished_notes(&mut self) {
+        for slot in &mut self.host_voices {
+            if slot.is_some_and(|voice| !self.synth.voice_is_alive(voice.voice_id)) {
+                *slot = None;
             }
         }
     }
@@ -197,9 +316,13 @@ impl Processor {
         self.values[id.index()] = value;
         match id {
             ParamId::Sequencer => {
+                // This parameter can itself release notes at this timestamp.
+                self.apply_pending_patch();
                 let synth = &mut self.synth;
                 self.sequencer
-                    .set_enabled(value >= 0.5, &mut |command| synth.handle(command));
+                    .set_enabled_tracked(value >= 0.5, &mut |command, voice_id| {
+                        sequencer_command(synth, command, voice_id)
+                    });
             }
             ParamId::MasterVolume => {}
             _ => self.patch_dirty = true,
@@ -210,14 +333,17 @@ impl Processor {
     pub fn panic(&mut self) {
         self.synth.handle(EngineCommand::Panic);
         self.sequencer.clear();
-        self.held = [0; 16];
+        self.host_voices = [None; POLYPHONY];
     }
 
     /// Release sequencer notes (processing stopped).
     pub fn release_sequencer(&mut self) {
+        self.apply_pending_patch();
         let synth = &mut self.synth;
         self.sequencer
-            .release_all(&mut |command| synth.handle(command));
+            .release_all_tracked(&mut |command, voice_id| {
+                sequencer_command(synth, command, voice_id)
+            });
     }
 
     fn apply_pending_patch(&mut self) {
@@ -240,10 +366,38 @@ impl Processor {
         let target = self.values[ParamId::MasterVolume.index()] as f32;
         for frame in frames {
             let synth = &mut self.synth;
-            self.sequencer.tick(&mut |command| synth.handle(command));
+            self.sequencer
+                .tick_tracked(&mut |command, voice_id| sequencer_command(synth, command, voice_id));
             let sample = self.synth.next_sample();
             self.master += (target - self.master) * self.master_coeff;
             write(frame, protect_master(sample * self.master));
+        }
+        self.prune_finished_notes();
+    }
+}
+
+/// Bind each sequencer onset to its real voice and release that generation
+/// later, even when the host plays the same channel/key or steals its slot.
+fn sequencer_command(
+    synth: &mut RealtimeSynth,
+    command: EngineCommand,
+    voice_id: Option<VoiceId>,
+) -> Option<VoiceId> {
+    match command {
+        EngineCommand::NoteOn {
+            channel,
+            note,
+            velocity,
+        } => synth.start_note(channel, note, velocity).ok(),
+        EngineCommand::NoteOff { .. } => {
+            if let Some(voice_id) = voice_id {
+                synth.release_voice(voice_id);
+            }
+            None
+        }
+        _ => {
+            synth.handle(command);
+            None
         }
     }
 }
@@ -332,6 +486,37 @@ mod tests {
         p.handle(HostEvent::Midi([0xB0, 123, 0]), &store);
         assert_eq!(p.active_voices(), 0);
         assert!(render(&mut p, 256).iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn pending_release_patch_applies_before_releasing_sequencer() {
+        let store = ParamStore::default();
+        let mut p = processor();
+        p.handle(
+            HostEvent::ParamValue {
+                id: ParamId::Sequencer.raw(),
+                value: 1.0,
+            },
+            &store,
+        );
+        p.handle(
+            HostEvent::Transport(Some(TransportInfo {
+                playing: true,
+                song_pos_beats: 0.0,
+                tempo: 120.0,
+            })),
+            &store,
+        );
+        assert!(render(&mut p, 512).iter().any(|sample| sample.abs() > 0.01));
+        p.handle(
+            HostEvent::ParamValue {
+                id: ParamId::AmpRelease.raw(),
+                value: 0.0,
+            },
+            &store,
+        );
+        p.release_sequencer();
+        assert!(render(&mut p, 512).iter().all(|sample| *sample == 0.0));
     }
 
     #[test]

@@ -2,14 +2,63 @@
 
 Status: NOT RUN. Complete one copy of the results table on Windows and one on Linux. Automated archive checks do not establish audio quality or hardware reliability.
 
-## Candidate download
+## Obtain the candidate
 
-Open the PR's **Release** workflow run and download the artifact for your OS. Extract the Actions artifact wrapper, then extract the inner Shelloop archive. Keep the patterns directory beside the executable. Run commands from the extracted package directory. On Windows use PowerShell and prefix the executable with `.\\shelloop.exe`; on Linux use `./shelloop`.
+Record the exact candidate commit and the build or Actions run used. A passing
+CI run does not complete the hardware and DAW checks below.
 
-Verify the inner archive before extracting it:
+### Untagged pull request or branch
 
-- Windows: `Get-FileHash .\\shelloop-v0.01-beta-windows-x86_64.zip -Algorithm SHA256`; compare with the accompanying .sha256 file.
-- Linux: `sha256sum -c shelloop-v0.01-beta-linux-x86_64.tar.gz.sha256`.
+Check out the candidate commit on the matching native OS and confirm it with
+`git rev-parse HEAD`. Install the prerequisites in the [build instructions](../README.md#build),
+including the [Windows toolchain setup](../README.md#option-b-build-the-current-version-from-source)
+when applicable. Use the [release procedure](RELEASING.md) for verification gates.
+Build the standalone runtime from the repository root:
+
+```sh
+cargo build --locked --release --features realtime-audio,midi,terminal-ui
+```
+
+Keep the checkout's `patterns` and `projects` directories available. Run the
+tests below from the repository root, replacing `shelloop` with
+`.\target\release\shelloop.exe` in Windows PowerShell or
+`./target/release/shelloop` on Linux/macOS. For plugin acceptance, use the
+[CLAP build and installation instructions](../clap-plugin/README.md#build) and
+[VST3 build instructions](../vst3/README.md#build-from-source) at that same commit.
+
+The PR's [CI workflow](../.github/workflows/ci.yml) builds standalone and CLAP
+on native runners, but does not upload those binaries. Its VST3 jobs upload
+these artifacts after building and checking the module's loader and factory:
+
+| Native runner | VST3 artifact |
+|---|---|
+| Linux (`ubuntu-latest`) | `vst3-ubuntu-latest` |
+| Windows (`windows-latest`) | `vst3-windows-latest` |
+| macOS Apple silicon (`macos-15`) | `vst3-macos-15` |
+| macOS Intel (`macos-15-intel`) | `vst3-macos-15-intel` |
+
+For a VST3 host test, download the matching artifact from the candidate CI run
+and extract `SHELLOOP.vst3`. It is a single file on Windows and a bundle
+directory on Linux/macOS. Preserve the whole bundle and record the run URL.
+The factory smoke check does not instantiate a DAW session, run a VST3
+validator, or establish audio/MIDI behavior.
+
+### Published tagged candidate
+
+The [Release workflow](../.github/workflows/release.yml) runs for a version tag
+or a manual dispatch naming an existing tag; it does not run for every PR.
+When the reviewed candidate has a published prerelease, download its native
+standalone archive and accompanying `.sha256` file from the repository's
+Releases page. Follow [RELEASING.md](RELEASING.md) for package provenance and
+verification. Compare the archive hash before extracting: on Windows, use
+`Get-FileHash -Algorithm SHA256` with the actual archive filename; on Linux,
+run `sha256sum -c` with its accompanying checksum filename.
+
+Run the tests from the extracted package directory, keeping `patterns` and
+`projects` beside the executable. Use `.\shelloop.exe` in Windows PowerShell
+or `./shelloop` on Linux/macOS. If downloading a Release Actions artifact,
+first extract its outer artifact wrapper to obtain the inner archives and
+their checksum files.
 
 ## Test procedure
 

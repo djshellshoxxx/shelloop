@@ -37,6 +37,7 @@ pub fn engine_command_from_midi(event: MidiEvent) -> Option<EngineCommand> {
 
 #[cfg(all(feature = "realtime-audio", feature = "terminal-ui"))]
 mod live {
+    use self::sample_memory::ResidentSampleBudget;
     #[cfg(feature = "midi")]
     use super::engine_command_from_midi;
     use crate::blackbox::{
@@ -69,9 +70,9 @@ mod live {
         spawn_realtime_recording, CompiledSamplePlayback, EngineCommand, LiveSequencer,
         MultiTrackEngine, MultiTrackProject, Oscillator, PanelLayout, Pattern, PatternStep,
         PeakHistory, PerformanceKey, PerformanceMix, PreparedTrack, QuantizeBoundary,
-        RealtimeSynth, SampleAssetBank, SampleContext, SampleMode, SampleSettings, ScopeTap,
-        SessionController, StartupOptions, TrackDefinition, TrackId, TrackKind, WavRecordingConfig,
-        WaveformStyle, XyPoint, DEFAULT_SAMPLE_MEMORY_BUDGET,
+        RealtimeSynth, SampleContext, SampleMode, SampleSettings, ScopeTap, SessionController,
+        StartupOptions, TrackDefinition, TrackId, TrackKind, WavRecordingConfig, WaveformStyle,
+        XyPoint, DEFAULT_SAMPLE_MEMORY_BUDGET,
     };
     use crossbeam_channel::{bounded, Receiver, Sender};
     use crossterm::event::{
@@ -109,6 +110,10 @@ mod live {
     const FALLBACK_INITIAL_HOLD: Duration = Duration::from_millis(650);
     const FALLBACK_REPEAT_GRACE: Duration = Duration::from_millis(180);
     const WAVEFORM_REDRAW_INTERVAL: Duration = Duration::from_millis(33);
+
+    #[cfg(test)]
+    mod capture_tests;
+    mod sample_memory;
 
     #[derive(Debug, Clone, Copy)]
     enum SequencerControl {
@@ -401,6 +406,7 @@ mod live {
     /// files and threads the controller must not touch.
     struct Services {
         controller: Option<SessionController>,
+        sample_memory: ResidentSampleBudget,
         resampler: Option<Resampler>,
         resample_normalize: bool,
         resample_destination: DestinationSpec,
@@ -610,6 +616,7 @@ mod live {
         fn poll(&mut self) -> StatusMessages {
             let mut messages = Vec::new();
             while self.garbage.try_recv().is_ok() {}
+            self.sample_memory.reclaim_released();
             let now = self.now_ms();
             let frame = self.transport_frame();
             let snapshot_scene = self.telemetry.snapshot().active_scene;
@@ -704,12 +711,17 @@ mod live {
             let pattern = Pattern::new(format!("resample {}", id.0), seed, 0.0, 0, steps_vec)?;
             let mut definition =
                 TrackDefinition::new(id, format!("Resample {}", id.0), TrackKind::Sample, pattern);
-            let absolute = finished.path.clone();
+            // Capture directories may be relative to the process directory.
+            // Resolve once before the track compiler applies its project base.
+            let absolute = fs::canonicalize(&finished.path)
+                .map_err(|error| format!("resolve finalized capture: {error}"))?;
             definition.sample = Some(SampleSettings::new(
                 absolute.to_string_lossy(),
                 SampleMode::OneShot,
             ));
-            let mut bank = SampleAssetBank::new(usize::MAX);
+            let mut bank = self
+                .sample_memory
+                .bank_for_capture(finished.decoded.frames.len())?;
             bank.insert_decoded(absolute.clone(), finished.decoded)?;
             let base = controller.project_dir();
             let prepared = PreparedTrack::new(
@@ -727,7 +739,9 @@ mod live {
             if let Some(sample) = definition.sample.as_mut() {
                 sample.path = project_relative(&base, &absolute);
             }
-            controller.add_sample_track(definition, prepared)
+            let message = controller.add_sample_track(definition, prepared)?;
+            self.sample_memory.record_bank(&bank);
+            Ok(message)
         }
 
         fn replace_capture(
@@ -743,14 +757,23 @@ mod live {
                 .find(|definition| definition.id == track)
                 .and_then(|definition| definition.sample.clone())
                 .ok_or_else(|| format!("track {} is not a sample track", track.0))?;
-            let absolute = finished.path.clone();
+            let absolute = fs::canonicalize(&finished.path)
+                .map_err(|error| format!("resolve finalized capture: {error}"))?;
             settings.path = absolute.to_string_lossy().into_owned();
-            let mut bank = SampleAssetBank::new(usize::MAX);
+            let mut bank = self
+                .sample_memory
+                .bank_for_capture(finished.decoded.frames.len())?;
             let asset = bank.insert_decoded(absolute.clone(), finished.decoded)?;
             let asset = bank.get(asset).ok_or("asset registration failed")?;
             let playback = CompiledSamplePlayback::new(asset, &settings, self.sample_rate)?;
             let base = controller.project_dir();
-            controller.replace_track_sample(track, project_relative(&base, &absolute), playback)
+            let message = controller.replace_track_sample(
+                track,
+                project_relative(&base, &absolute),
+                playback,
+            )?;
+            self.sample_memory.record_bank(&bank);
+            Ok(message)
         }
 
         fn status_text(&self) -> (Option<String>, Option<String>) {
@@ -792,12 +815,29 @@ mod live {
     }
 
     fn project_relative(base: &Path, path: &Path) -> String {
-        path.strip_prefix(base)
-            .ok()
-            .filter(|relative| !base.as_os_str().is_empty() && !relative.as_os_str().is_empty())
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
+        // Compare paths in the same absolute coordinate system. A bare
+        // project filename has an empty parent, which denotes the cwd.
+        let base = if base.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            base
+        };
+        if let Ok(base) = fs::canonicalize(base) {
+            if let Ok(relative) = path.strip_prefix(base) {
+                if !relative.as_os_str().is_empty() {
+                    let relative = relative.to_string_lossy();
+                    return if cfg!(windows) {
+                        relative.replace('\\', "/")
+                    } else {
+                        // A backslash is a valid filename character on Unix.
+                        relative.into_owned()
+                    };
+                }
+            }
+        }
+        // Preserve native absolute syntax, including Windows verbatim path
+        // prefixes, when the capture is outside the project directory.
+        path.to_string_lossy().into_owned()
     }
 
     fn describe_resample(state: &ResampleState) -> String {
@@ -1047,6 +1087,8 @@ mod live {
             .as_ref()
             .filter(|bank| !bank.is_empty())
             .map(|bank| (bank.len(), bank.used_bytes()));
+        let resident_samples =
+            ResidentSampleBudget::new(DEFAULT_SAMPLE_MEMORY_BUDGET, sample_assets.as_ref());
         let has_sequencer = pattern.is_some() || project.is_some();
 
         let (command_sender, command_receiver) = bounded(COMMAND_QUEUE_CAPACITY);
@@ -1289,6 +1331,7 @@ mod live {
         });
         let mut services = Services {
             controller,
+            sample_memory: resident_samples,
             resampler,
             resample_normalize: false,
             resample_destination: DestinationSpec::AssetOnly,
@@ -1398,10 +1441,14 @@ mod live {
         };
 
         request_panic(&command_sender, &sequencer_sender);
-        // Shut capture services down while the callback still runs, so an
-        // armed resample is cancelled cleanly instead of timing out.
-        services.shutdown();
+        // Ask the running callback to cancel, then release its producers even
+        // if a lost device has stopped callbacks. Service cleanup can now
+        // finish before process exit without waiting on a still-owned stream.
+        if let Some(resampler) = services.resampler.as_mut() {
+            let _ = resampler.cancel();
+        }
         drop(audio);
+        services.shutdown();
 
         let recording_result = match recording_finalizer {
             Some(finalizer) => finalizer.finish().map(|summary| {

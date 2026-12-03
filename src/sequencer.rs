@@ -75,7 +75,11 @@ impl LiveSequencer {
         self.playing
     }
 
+    /// Restart at beat zero while retaining the current tempo.
     pub fn restart(&mut self) {
+        let mut clock = self.scheduler.clock();
+        clock.restart();
+        self.scheduler.set_clock(clock);
         self.position_frame = 0;
         self.playing = true;
         self.invalidate_cache();

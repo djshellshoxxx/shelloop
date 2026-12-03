@@ -24,6 +24,7 @@ Purpose, entry points and invariants of the modules added for the sound-design e
 | `src/music/command.rs` | Text syntax for the musical commands; parse only. | `parse_music_command`, `MusicCommand` | the modules above |
 | `src/metronome.rs` | Click synthesis and count-in clock, sample accurate, allocation free. | `Metronome`, `CountIn` | none |
 | `src/autosave.rs` | Autosave policy (interval, dirty check) and the sidecar path. Writing happens in the controller. | `AutosavePolicy`, `autosave_path` | none |
+| `src/runtime/live/sample_memory.rs` | Control-thread accounting of resident decoded buffers across playback, queued messages, and deferred garbage. Shared allocations count once; dead weak references are reclaimed before crediting bytes. | private `ResidentSampleBudget` | `sample`, `Arc`/`Weak` |
 
 ## Integration seams
 
@@ -38,6 +39,10 @@ Purpose, entry points and invariants of the modules added for the sound-design e
 * `sequencer.rs` — `retime` re-anchors the grid. It rebuilds only the lookahead cache and keeps pending note-offs, so no sounding note is stranded.
 * `multitrack.rs` — `retime`, `set_metronome`, `start_count_in`. The engine mixes the click into the master before `protect_master`, only when non-zero. `frames_per_bar` is not changed by retime, so scene and chain bar timing is preserved.
 * `clap-plugin/` — parameters 15–22 appended; ids 0–14 frozen by `original_parameter_ids_are_frozen`.
+* `engine.rs` / `voice.rs` — additive generation-checked note handles (`start_note`, `release_voice`, `choke_voice`, `voice_is_alive`, `note_off_id`) support independent note sources and selective immediate stops. Existing key-based `EngineCommand` handling remains compatible.
+* `clap-plugin/processor.rs` — a fixed table associates each host note's complete CLAP address with its voice generation through held, sustained, and release-tail states. Private FFI decoding retains addresses without changing public `HostEvent` variants. `HostSequencer` keeps voice IDs in its existing pending-off slots; public sequencer callbacks keep their existing commands.
+* `runtime.rs` — finalized captures are resolved before preparation, checked against resident sample capacity, and recorded in the memory inventory only after controller queue admission. Rejected registration keeps the WAV as an asset-only result. The inventory never holds audio strongly; the finalizer's incoming decoded buffer remains a separately bounded transient.
+* `controller.rs` / `editor_command.rs` — new capture tracks stage their primary and alternate pattern editors before audio handoff. An accepted handoff commits only those new records, preserving existing selection and undo histories.
 
 ## Real-time invariants
 
@@ -46,6 +51,8 @@ Purpose, entry points and invariants of the modules added for the sound-design e
 * Slice tables, shaping and modulation are `Copy` so nothing needs freeing on the audio thread.
 * Chords, ratios and humanize live in fixed arrays inside `CompiledPattern` (`MAX_CHORD_EXTRA_NOTES` per step). Metronome and count-in keep scalar state only. `tests/realtime_allocations.rs` covers a count-in followed by playback with the metronome on.
 * A tempo change never re-emits an event before the change point and never drops one after it (`tests/musical_scheduler.rs`).
+* CLAP host-note metadata has 16 slots and sequencer pending-off metadata has 64 slots. Stolen generations cannot release a replacement voice. The FFI host tests measure allocations and deallocations during every process callback.
+* Sample budget accounting, weak-reference reclamation, path resolution, and capture finalization run outside the audio callback. Shutdown releases the audio stream before waiting for services; stalled capture cleanup has a bounded control-side wait.
 
 ## Migration notes
 

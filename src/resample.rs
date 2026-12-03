@@ -15,6 +15,9 @@ use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use std::path::{Path, PathBuf};
 use std::thread;
 
+#[cfg(test)]
+mod shutdown_tests;
+
 pub const RESAMPLE_BLOCK_FRAMES: usize = 1024;
 pub const RESAMPLE_QUEUE_BLOCKS: usize = 128;
 pub const MAX_RESAMPLE_BARS: u16 = 64;
@@ -339,7 +342,6 @@ pub struct Resampler {
     pending: Option<PendingCapture>,
     finalize_results: (Sender<FinalizeResult>, Receiver<FinalizeResult>),
     next_id: u64,
-    frame_hint: u64,
 }
 
 impl Resampler {
@@ -358,7 +360,6 @@ impl Resampler {
             pending: None,
             finalize_results: bounded(4),
             next_id: 1,
-            frame_hint: 0,
         }
     }
 
@@ -504,7 +505,6 @@ impl Resampler {
     /// Advance the state machine. Returns a capture when finalization and
     /// decoding succeeded; it is never returned before that.
     pub fn poll(&mut self, current_frame: u64) -> Option<FinishedCapture> {
-        self.frame_hint = current_frame;
         if let ResampleState::Armed {
             capture_id,
             start_frame,
@@ -575,21 +575,77 @@ impl Resampler {
         }
     }
 
-    /// Bounded shutdown: cancels an active capture and waits briefly for
-    /// finalization.
+    /// Request cancellation and wait at most two seconds for cleanup.
+    /// A stopped callback may still own the producer; background cleanup
+    /// retains its return queue until the callback resumes or is dropped.
     pub fn shutdown(mut self) {
         let _ = self.cancel();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while self.busy() && std::time::Instant::now() < deadline {
-            let _ = self.poll(self.frame_hint);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        // The callback is gone (or never answered): finish the writer and
-        // remove the partial file so no `.wav.part` is left behind.
-        if let Some(mut pending) = self.pending.take() {
-            if let Some(finalizer) = pending.finalizer.take() {
-                let _ = finalizer.finish();
+        let Self {
+            control,
+            returns,
+            pending,
+            finalize_results,
+            state,
+            ..
+        } = self;
+        // A disconnected control receiver does not by itself release a
+        // queued Start's producer while this sender still owns the channel.
+        drop(control);
+        let timeout = std::time::Duration::from_secs(2);
+        if let Some(pending) = pending {
+            let retained_path = pending.temp_path.clone();
+            let (done, completion) = bounded(1);
+            let spawned = thread::Builder::new()
+                .name("shelloop-resample-shutdown".into())
+                .spawn(move || {
+                    finish_shutdown_capture(pending, returns);
+                    let _ = done.send(());
+                });
+            match spawned {
+                Ok(_) => {
+                    let _ = completion.recv_timeout(timeout);
+                }
+                Err(error) => {
+                    // Never fall back to joining a live writer on the caller.
+                    // Keep the partial file available for recovery.
+                    eprintln!(
+                        "could not start resample cleanup; partial capture {} retained: {error}",
+                        retained_path.display()
+                    );
+                }
             }
+        } else if matches!(state, ResampleState::Finalizing { .. }) {
+            // A completed capture's existing finalizer owns its file already.
+            // Let it finish, but keep the same bounded caller wait.
+            let _ = finalize_results.1.recv_timeout(timeout);
+        }
+    }
+}
+
+/// Runs off the control and audio threads. The return receiver stays alive
+/// through a late cancellation, so CaptureTap can hand back its producer.
+fn finish_shutdown_capture(mut pending: PendingCapture, returns: Receiver<CaptureReturn>) {
+    let completed = loop {
+        match returns.recv() {
+            Ok(returned) => {
+                let matching = returned.id == pending.id;
+                let cancelled = returned.cancelled;
+                drop(returned.producer);
+                if matching {
+                    break !cancelled;
+                }
+            }
+            // The stream dropped the producer (or its unconsumed Start).
+            Err(_) => break false,
+        }
+    };
+    if let Some(finalizer) = pending.finalizer.take() {
+        if completed {
+            // The last frame may have finished just before the user quit.
+            // Preserve that completed take instead of treating it as cancelled.
+            let _ = finalize_capture(pending, finalizer);
+        } else {
+            let _ = finalizer.finish();
             let _ = std::fs::remove_file(&pending.temp_path);
         }
     }

@@ -9,9 +9,11 @@
 //! each ratchet, and probability uses the same deterministic hash (with a
 //! project seed of 0).
 //!
-//! Nothing here allocates after construction.
+//! Nothing here allocates after construction. The plugin's tracked entry
+//! points retain each note's voice generation in the pending-off array;
+//! legacy public callbacks continue receiving the same engine commands.
 
-use shelloop::{EngineCommand, Pattern, PatternStep};
+use shelloop::{EngineCommand, Pattern, PatternStep, VoiceId};
 
 /// Steps per beat (sixteenth notes in 4/4).
 pub const STEPS_PER_BEAT: f64 = 4.0;
@@ -32,6 +34,7 @@ const MAX_TEMPO: f64 = 999.0;
 struct PendingOff {
     beat: f64,
     note: u8,
+    voice_id: Option<VoiceId>,
 }
 
 /// Transport information relevant to the sequencer.
@@ -74,7 +77,11 @@ impl HostSequencer {
             transport_playing: false,
             beat: 0.0,
             beats_per_sample: 120.0 / 60.0 / sample_rate,
-            pending: [PendingOff { beat: 0.0, note: 0 }; PENDING_CAPACITY],
+            pending: [PendingOff {
+                beat: 0.0,
+                note: 0,
+                voice_id: None,
+            }; PENDING_CAPACITY],
             pending_len: 0,
         })
     }
@@ -98,8 +105,19 @@ impl HostSequencer {
     /// Turn note generation on or off. Turning it off releases every note
     /// the sequencer started.
     pub fn set_enabled(&mut self, enabled: bool, emit: &mut impl FnMut(EngineCommand)) {
+        self.set_enabled_tracked(enabled, &mut |command, _| {
+            emit(command);
+            None
+        });
+    }
+
+    pub(crate) fn set_enabled_tracked(
+        &mut self,
+        enabled: bool,
+        emit: &mut impl FnMut(EngineCommand, Option<VoiceId>) -> Option<VoiceId>,
+    ) {
         if self.enabled && !enabled {
-            self.release_all(emit);
+            self.release_all_tracked(emit);
         }
         self.enabled = enabled;
     }
@@ -107,11 +125,22 @@ impl HostSequencer {
     /// Follow the host transport. `None` means the host sent no transport,
     /// which is treated as stopped.
     pub fn sync(&mut self, transport: Option<TransportInfo>, emit: &mut impl FnMut(EngineCommand)) {
+        self.sync_tracked(transport, &mut |command, _| {
+            emit(command);
+            None
+        });
+    }
+
+    pub(crate) fn sync_tracked(
+        &mut self,
+        transport: Option<TransportInfo>,
+        emit: &mut impl FnMut(EngineCommand, Option<VoiceId>) -> Option<VoiceId>,
+    ) {
         let Some(info) = transport.filter(|info| {
             info.playing && info.song_pos_beats.is_finite() && info.tempo.is_finite()
         }) else {
             if self.transport_playing {
-                self.release_all(emit);
+                self.release_all_tracked(emit);
             }
             self.transport_playing = false;
             return;
@@ -120,7 +149,7 @@ impl HostSequencer {
         self.beats_per_sample = info.tempo.clamp(MIN_TEMPO, MAX_TEMPO) / 60.0 / self.sample_rate;
         let jumped = (info.song_pos_beats - self.beat).abs() > RELOCATE_THRESHOLD_BEATS;
         if !self.transport_playing || jumped {
-            self.release_all(emit);
+            self.release_all_tracked(emit);
         }
         self.beat = info.song_pos_beats;
         self.transport_playing = true;
@@ -128,11 +157,24 @@ impl HostSequencer {
 
     /// Release every sounding sequencer note.
     pub fn release_all(&mut self, emit: &mut impl FnMut(EngineCommand)) {
+        self.release_all_tracked(&mut |command, _| {
+            emit(command);
+            None
+        });
+    }
+
+    pub(crate) fn release_all_tracked(
+        &mut self,
+        emit: &mut impl FnMut(EngineCommand, Option<VoiceId>) -> Option<VoiceId>,
+    ) {
         for pending in &self.pending[..self.pending_len] {
-            emit(EngineCommand::NoteOff {
-                channel: self.channel,
-                note: pending.note,
-            });
+            emit(
+                EngineCommand::NoteOff {
+                    channel: self.channel,
+                    note: pending.note,
+                },
+                pending.voice_id,
+            );
         }
         self.pending_len = 0;
     }
@@ -144,6 +186,16 @@ impl HostSequencer {
 
     /// Advance one sample, emitting the commands that fall inside it.
     pub fn tick(&mut self, emit: &mut impl FnMut(EngineCommand)) {
+        self.tick_tracked(&mut |command, _| {
+            emit(command);
+            None
+        });
+    }
+
+    pub(crate) fn tick_tracked(
+        &mut self,
+        emit: &mut impl FnMut(EngineCommand, Option<VoiceId>) -> Option<VoiceId>,
+    ) {
         if !self.transport_playing {
             return;
         }
@@ -155,10 +207,13 @@ impl HostSequencer {
         while index > 0 {
             index -= 1;
             if self.pending[index].beat < end {
-                emit(EngineCommand::NoteOff {
-                    channel: self.channel,
-                    note: self.pending[index].note,
-                });
+                emit(
+                    EngineCommand::NoteOff {
+                        channel: self.channel,
+                        note: self.pending[index].note,
+                    },
+                    self.pending[index].voice_id,
+                );
                 self.pending_len -= 1;
                 self.pending[index] = self.pending[self.pending_len];
             }
@@ -170,7 +225,12 @@ impl HostSequencer {
         self.beat = end;
     }
 
-    fn emit_note_ons(&mut self, start: f64, end: f64, emit: &mut impl FnMut(EngineCommand)) {
+    fn emit_note_ons(
+        &mut self,
+        start: f64,
+        end: f64,
+        emit: &mut impl FnMut(EngineCommand, Option<VoiceId>) -> Option<VoiceId>,
+    ) {
         let len = self.steps.len() as i64;
         let current = (start / STEP_BEATS).floor() as i64;
         let micro_scale = self.beats_per_sample;
@@ -209,14 +269,18 @@ impl HostSequencer {
                 if self.pending_len >= PENDING_CAPACITY || step.velocity <= 0.0 {
                     continue;
                 }
-                emit(EngineCommand::NoteOn {
-                    channel: self.channel,
-                    note: step.note.min(127),
-                    velocity: step.velocity.clamp(0.0, 1.0),
-                });
+                let voice_id = emit(
+                    EngineCommand::NoteOn {
+                        channel: self.channel,
+                        note: step.note.min(127),
+                        velocity: step.velocity.clamp(0.0, 1.0),
+                    },
+                    None,
+                );
                 self.pending[self.pending_len] = PendingOff {
                     beat: at + duration,
                     note: step.note.min(127),
+                    voice_id,
                 };
                 self.pending_len += 1;
             }

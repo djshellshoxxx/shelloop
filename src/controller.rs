@@ -2487,7 +2487,14 @@ impl SessionController {
                         .ok()
                         .and_then(|dir| absolute.strip_prefix(dir).ok().map(Path::to_path_buf))
                     {
-                        Some(relative) => relative.to_string_lossy().replace('\\', "/"),
+                        Some(relative) => {
+                            let relative = relative.to_string_lossy();
+                            if cfg!(windows) {
+                                relative.replace('\\', "/")
+                            } else {
+                                relative.into_owned()
+                            }
+                        }
                         None => absolute.to_string_lossy().into_owned(),
                     };
                 }
@@ -2500,7 +2507,8 @@ impl SessionController {
         Ok(format!("project saved to {}", path.display()))
     }
 
-    /// Register a finished resample as a sample track (new or replaced).
+    /// Register a finished resample as a new sample track. Validation and
+    /// editor preparation finish before the audio handoff changes the session.
     pub fn add_sample_track(
         &mut self,
         definition: crate::TrackDefinition,
@@ -2511,10 +2519,24 @@ impl SessionController {
                 "projects hold at most {MAX_REALTIME_TRACKS} tracks"
             ));
         }
+        definition.validate()?;
         let id = definition.id;
+        if prepared.id() != id {
+            return Err("prepared sample track ID does not match its definition".into());
+        }
+        if self.project.tracks.iter().any(|track| track.id == id) {
+            return Err(format!("track {} already exists", id.0));
+        }
+        let editors = self.editors.prepare_track(
+            id,
+            definition.pattern.clone(),
+            definition
+                .pattern_library
+                .iter()
+                .map(|entry| (entry.id, entry.pattern.clone())),
+        )?;
         self.send(AudioMessage::AddTrack(prepared))?;
-        self.editors
-            .add_pattern(id, crate::PRIMARY_PATTERN_ID, definition.pattern.clone())?;
+        self.editors.commit_prepared_track(editors);
         self.mixer.push((
             id,
             MixerMirror {
@@ -2532,15 +2554,20 @@ impl SessionController {
 
     /// Next unused track ID.
     pub fn next_track_id(&self) -> TrackId {
-        TrackId(
-            self.project
-                .tracks
-                .iter()
-                .map(|track| track.id.0)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1),
-        )
+        let largest = self
+            .project
+            .tracks
+            .iter()
+            .map(|track| track.id.0)
+            .max()
+            .unwrap_or(0);
+        TrackId(largest.checked_add(1).unwrap_or_else(|| {
+            // At most 16 IDs are occupied, so this finds a free positive ID
+            // within the first 17 candidates even after the u16 maximum.
+            (1..=u16::MAX)
+                .find(|id| self.project.tracks.iter().all(|track| track.id.0 != *id))
+                .expect("bounded projects leave unused track IDs")
+        }))
     }
 
     pub fn replace_track_sample(

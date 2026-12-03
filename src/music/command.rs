@@ -282,7 +282,7 @@ fn parse_pattern_op(args: &[&str]) -> Result<MusicCommand, String> {
             let semitones: i32 = semitones
                 .parse()
                 .map_err(|_| format!("invalid transpose amount: {semitones}"))?;
-            if semitones.abs() > MAX_TRANSPOSE_SEMITONES {
+            if !(-MAX_TRANSPOSE_SEMITONES..=MAX_TRANSPOSE_SEMITONES).contains(&semitones) {
                 return Err(format!(
                     "transpose must be within ±{MAX_TRANSPOSE_SEMITONES}"
                 ));
@@ -453,5 +453,20 @@ mod tests {
             MusicCommand::AutosaveEvery(30_000)
         );
         assert!(parse_music_command("autosave every 0").is_err());
+    }
+
+    #[test]
+    fn transpose_bounds_reject_extreme_signed_integers() {
+        for semitones in [-48, 0, 48] {
+            let command = format!("pattern transpose {semitones}");
+            assert_eq!(
+                parse_music_command(&command).unwrap(),
+                MusicCommand::PatternTranspose(semitones)
+            );
+        }
+        for semitones in [i32::MIN, -49, 49, i32::MAX] {
+            let command = format!("pattern transpose {semitones}");
+            assert!(parse_music_command(&command).is_err(), "{command}");
+        }
     }
 }

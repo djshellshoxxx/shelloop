@@ -142,6 +142,35 @@ impl ProjectPatternEditors {
         Ok(())
     }
 
+    /// Stage one new track's editors without cloning or changing existing
+    /// histories. The caller can complete a fallible handoff before commit.
+    pub(crate) fn prepare_track(
+        &self,
+        track: TrackId,
+        primary: Pattern,
+        library: impl IntoIterator<Item = (PatternId, Pattern)>,
+    ) -> Result<Self, String> {
+        if self.tracks.iter().any(|entry| entry.id == track) {
+            return Err(format!("track {} already has pattern editors", track.0));
+        }
+        if self.track_ids().len() >= MAX_REALTIME_TRACKS {
+            return Err(format!(
+                "pattern editor supports at most {MAX_REALTIME_TRACKS} tracks"
+            ));
+        }
+        let mut prepared = Self::new([(track, primary)], self.history_capacity)?;
+        for (pattern_id, pattern) in library {
+            prepared.add_pattern(track, pattern_id, pattern)?;
+        }
+        Ok(prepared)
+    }
+
+    /// Commit editors from `prepare_track` after the handoff succeeds.
+    /// Existing selections and undo/redo histories remain untouched.
+    pub(crate) fn commit_prepared_track(&mut self, prepared: Self) {
+        self.tracks.extend(prepared.tracks);
+    }
+
     pub fn selected_track(&self) -> TrackId {
         self.selected_track
     }
