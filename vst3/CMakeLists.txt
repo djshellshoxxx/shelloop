@@ -80,8 +80,10 @@ target_add_vst3_wrapper(
 if(WIN32)
   # Native libraries a Rust static library needs on Windows, plus an explicit
   # export so the wrapper finds `clap_entry` in its own module.
+  # Rust's address-wait primitives need Synchronization.lib at the final link:
+  # https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-waitonaddress
   target_link_libraries(shelloop_vst3 PRIVATE
-    "${RUST_STATICLIB}" ws2_32 userenv ntdll bcrypt advapi32 kernel32 shell32 ole32 oleaut32 dbghelp)
+    "${RUST_STATICLIB}" ws2_32 userenv ntdll bcrypt advapi32 kernel32 shell32 ole32 oleaut32 dbghelp synchronization)
   target_link_options(shelloop_vst3 PRIVATE "/EXPORT:clap_entry,DATA" "/INCLUDE:clap_entry")
 elseif(APPLE)
   # Mach-O uses force_load rather than ELF whole-archive/export-dynamic-symbol.

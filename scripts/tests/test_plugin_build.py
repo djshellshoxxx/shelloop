@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import plistlib
+import shutil
 import subprocess
 import unittest
 
@@ -32,6 +33,54 @@ class ModuleBinaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(FileNotFoundError):
                 build.module_binary(Path(directory))
+
+
+@unittest.skipUnless(shutil.which('cmake'), 'CMake is required for the link contract')
+class WindowsLinkTests(unittest.TestCase):
+    def test_vst3_links_the_windows_address_wait_import_library(self):
+        # Configure the real target against a tiny local wrapper: no network,
+        # Rust build or Windows cross compiler is needed to inspect its link
+        # dependencies. Native Windows CI still verifies the resulting DLL.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wrapper = root / 'wrapper'
+            wrapper.mkdir()
+            (wrapper / 'stub.cpp').write_text('void wrapper_stub() {}\n')
+            (wrapper / 'CMakeLists.txt').write_text('''
+function(target_add_vst3_wrapper)
+  cmake_parse_arguments(WRAPPER "" "TARGET;OUTPUT_NAME" "" ${ARGN})
+  target_sources(${WRAPPER_TARGET} PRIVATE
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/stub.cpp")
+endfunction()
+''')
+            rust = root / 'rust'
+            rust.mkdir()
+            (rust / 'shelloop_clap.lib').touch()
+            vst3 = (SCRIPTS.parent / 'vst3').as_posix()
+            (root / 'CMakeLists.txt').write_text(f'''
+cmake_minimum_required(VERSION 3.21)
+project(link_contract LANGUAGES C CXX)
+# Keep the native compiler while exercising the Windows dependency branch.
+function(project)
+endfunction()
+set(WIN32 TRUE)
+set(APPLE FALSE)
+add_subdirectory("{vst3}" shelloop-vst3)
+get_target_property(libraries shelloop_vst3 LINK_LIBRARIES)
+file(WRITE "${{CMAKE_BINARY_DIR}}/link-libraries.txt" "${{libraries}}")
+''')
+            configured = root / 'build'
+            result = subprocess.run([
+                'cmake', '-S', str(root), '-B', str(configured),
+                f'-DFETCHCONTENT_SOURCE_DIR_CLAP-WRAPPER={wrapper}',
+                f'-DRUST_TARGET_DIR={rust}',
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            libraries = (configured / 'link-libraries.txt').read_text().split(';')
+            # Microsoft specifies Synchronization.lib for WaitOnAddress,
+            # WakeByAddressSingle and WakeByAddressAll. Rust staticlib users
+            # must supply these system imports at their final native link.
+            self.assertIn('synchronization', libraries)
 
 
 class MacPackageTests(unittest.TestCase):
