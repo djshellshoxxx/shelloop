@@ -32,8 +32,11 @@ def module_binary(bundle):
 
 def main(out_dir):
     run("cargo", "build", "--locked", "--release", "-p", "shelloop-clap")
-    run("cmake", "-S", "vst3", "-B", str(BUILD), "-DCMAKE_BUILD_TYPE=Release")
+    run("cmake", "-S", "vst3", "-B", str(BUILD), "-DCMAKE_BUILD_TYPE=Release",
+        "-DBUILD_TESTING=ON")
     run("cmake", "--build", str(BUILD), "--config", "Release", "--parallel", "2")
+    run("ctest", "--test-dir", str(BUILD), "--build-config", "Release",
+        "--output-on-failure", "--no-tests=error")
     found = sorted(p for p in BUILD.rglob("SHELLOOP.vst3") if p.is_file() or p.is_dir())
     if not found:
         raise FileNotFoundError(f"SHELLOOP.vst3 was not produced under {BUILD}")

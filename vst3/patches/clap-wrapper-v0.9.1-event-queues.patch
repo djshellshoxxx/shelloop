@@ -1,0 +1,362 @@
+--- a/src/detail/vst3/process.h
++++ b/src/detail/vst3/process.h
+@@ -39,6 +39,8 @@
+ class ProcessAdapter
+ {
+  public:
++  ~ProcessAdapter();
++
+   typedef union clap_multi_event
+   {
+     clap_event_header_t header;
+@@ -71,6 +73,8 @@
+                        Steinberg::Vst::IComponentHandler* componenthandler, IAutomation* automation,
+                        bool enablePolyPressure, bool supportsTuningNoteExpression);
+   void process(Steinberg::Vst::ProcessData& data);
++  // Check the complete block before translating events or changing plugin state.
++  bool acceptsProcessData(const Steinberg::Vst::ProcessData& data) const;
+   void flush();
+   void processOutputParams(Steinberg::Vst::ProcessData& data);
+   void activateAudioBus(Steinberg::Vst::BusDirection dir, Steinberg::int32 index,
+@@ -85,6 +89,7 @@
+                                      const clap_event_header_t* event);
+
+  private:
++  static constexpr size_t kEventCapacity = 65536;
+   void sortEventIndices();
+   void processInputEvents(Steinberg::Vst::IEventList* eventlist);
+
+--- a/src/detail/vst3/process.cpp
++++ b/src/detail/vst3/process.cpp
+@@ -13,6 +13,14 @@
+ namespace Clap
+ {
+ using namespace Steinberg;
++
++ProcessAdapter::~ProcessAdapter()
++{
++  delete[] _silent_input;
++  delete[] _silent_output;
++  delete[] _input_ports;
++  delete[] _output_ports;
++}
+
+ void ProcessAdapter::setupProcessing(const clap_plugin_t* plugin, const clap_plugin_params_t* ext_params,
+                                      Vst::BusList& audioinputs, Vst::BusList& audiooutputs,
+@@ -111,15 +119,17 @@
+   _out_events.try_push = output_events_try_push;
+
+   _events.clear();
+-  _events.reserve(8192);
++  _events.reserve(kEventCapacity);
+   _eventindices.clear();
+-  _eventindices.reserve(_events.capacity());
++  _eventindices.reserve(kEventCapacity);
+
+   _out_events.ctx = this;
+
+   _gesturedParameters.reserve(8192);
+
+-  _activeNotes.reserve(32);
++#if !CLAP_WRAPPER_DISABLE_NOTE_EXPRESSIONS
++  _activeNotes.reserve(kEventCapacity);
++#endif
+
+   _supportsPolyPressure = enablePolyPressure;
+   _supportsTuningNoteExpression = supportsTuningNoteExpression;
+@@ -168,6 +178,92 @@
+     // sortEventIndices(); call only if there would be any input event
+     _ext_params->flush(_plugin, _processData.in_events, _processData.out_events);
+   }
++}
++
++bool ProcessAdapter::acceptsProcessData(const Steinberg::Vst::ProcessData& data) const
++{
++  if (!parameters || data.numSamples < 0 || data.symbolicSampleSize != Vst::kSample32)
++    return false;
++
++  // Stable storage is allocated only by setupProcessing. Reject the entire
++  // block rather than reallocating in process or silently losing later points.
++  size_t remaining = std::min(kEventCapacity, std::min(_events.capacity(), _eventindices.capacity()));
++  auto consume = [&](size_t count)
++  {
++    if (count > remaining) return false;
++    remaining -= count;
++    return true;
++  };
++
++  if (data.inputParameterChanges)
++  {
++    auto count = data.inputParameterChanges->getParameterCount();
++    if (count < 0 || static_cast<size_t>(count) > kEventCapacity) return false;
++    for (decltype(count) i = 0; i < count; ++i)
++    {
++      auto queue = data.inputParameterChanges->getParameterData(i);
++      if (!queue) return false;
++      auto points = queue->getPointCount();
++      if (points < 0) return false;
++      auto id = queue->getParameterId();
++      if (!parameters->getParameter(id) ||
++          std::find(_gesturedParameters.begin(), _gesturedParameters.end(), id) !=
++              _gesturedParameters.end())
++        continue;
++      if (!consume(static_cast<size_t>(points))) return false;
++    }
++  }
++
++  if (data.inputEvents)
++  {
++    auto count = data.inputEvents->getEventCount();
++    if (count < 0 || static_cast<size_t>(count) > kEventCapacity) return false;
++#if !CLAP_WRAPPER_DISABLE_NOTE_EXPRESSIONS
++    if (_activeNotes.size() > kEventCapacity) return false;
++    size_t active = std::count_if(_activeNotes.begin(), _activeNotes.end(),
++                                  [](const ActiveNote& note) { return note.used; });
++    size_t availableNotes = std::min(kEventCapacity, _activeNotes.capacity()) - active;
++    size_t newNotes = 0;
++#endif
++    for (decltype(count) i = 0; i < count; ++i)
++    {
++      Vst::Event event{};
++      if (data.inputEvents->getEvent(i, event) != kResultOk) return false;
++      size_t translated = 0;
++      switch (event.type)
++      {
++        case Vst::Event::kNoteOnEvent:
++          translated = 1;
++#if !CLAP_WRAPPER_DISABLE_NOTE_EXPRESSIONS
++          if (availableNotes == 0) return false;
++          --availableNotes;
++          ++newNotes;
++          if (_supportsTuningNoteExpression && event.noteOn.tuning != 0) ++translated;
++#endif
++          break;
++        case Vst::Event::kNoteOffEvent:
++          translated = 1;
++          break;
++        case Vst::Event::kDataEvent:
++          translated = event.data.type == Vst::DataEvent::DataTypes::kMidiSysEx ? 1 : 0;
++          break;
++#if !CLAP_WRAPPER_DISABLE_NOTE_EXPRESSIONS
++        case Vst::Event::kPolyPressureEvent:
++          translated = _supportsPolyPressure ? 1 : 0;
++          break;
++        case Vst::Event::kNoteExpressionValueEvent:
++          // One expression may target multiple records with the same note id.
++          // This upper bound also covers note-ons earlier in this event list.
++          translated = active + newNotes;
++          break;
++#endif
++        default:
++          break;
++      }
++      if (!consume(translated)) return false;
++    }
++  }
++  return true;
+ }
+
+ // this converts the ProcessContext data from VST to CLAP
+@@ -272,8 +368,6 @@
+   _events.clear();
+   _eventindices.clear();
+
+-  processInputEvents(_vstdata->inputEvents);
+-
+   if (_vstdata->inputParameterChanges)
+   {
+     auto numPevent = _vstdata->inputParameterChanges->getParameterCount();
+@@ -301,8 +395,15 @@
+
+           Vst::ParamValue value;
+           int32 offset;
+-          if (k->getPoint(nums - 1, offset, value) == kResultOk)
++          for (decltype(nums) point = 0; point < nums; ++point)
+           {
++            if (k->getPoint(point, offset, value) != kResultOk) continue;
++            if (!std::isfinite(value)) continue;
++            // The wrapper's legacy step counts include the number of values.
++            // Keep their lower-value mapping, but clamp the encoded endpoint
++            // before integer conversion so 1.0 cannot become MIDI 128/16384.
++            const auto midiValue = static_cast<uint16_t>(
++                std::clamp(param->asClapValue(value), param->min_value, param->max_value));
+             // create MIDI event
+             clap_multi_event_t n;
+             n.param.header.type = CLAP_EVENT_MIDI;
+@@ -316,29 +417,27 @@
+             {
+               case Vst::ControllerNumbers::kAfterTouch:
+                 n.midi.data[0] = 0xD0 | param->channel;
+-                n.midi.data[1] = param->asClapValue(value);
++                n.midi.data[1] = static_cast<uint8_t>(midiValue);
+                 n.midi.data[2] = 0;
+                 break;
+               case Vst::ControllerNumbers::kPitchBend:
+               {
+-                auto val = (uint16_t)param->asClapValue(value);
+                 n.midi.data[0] = 0xE0 | param->channel;  // $Ec
+-                n.midi.data[1] = (val & 0x7F);           // LSB
+-                n.midi.data[2] = (val >> 7) & 0x7F;      // MSB
++                n.midi.data[1] = (midiValue & 0x7F);           // LSB
++                n.midi.data[2] = (midiValue >> 7) & 0x7F;      // MSB
+               }
+               break;
+               case Vst::ControllerNumbers::kCtrlProgramChange:
+               {
+-                auto val = (uint16_t)param->asClapValue(value);
+                 n.midi.data[0] = 0xC0 | param->channel;  // $Cc
+-                n.midi.data[1] = (val & 0x7F);           // only one byte
++                n.midi.data[1] = (midiValue & 0x7F);           // only one byte
+                 n.midi.data[2] = 0;
+               }
+               break;
+               default:
+                 n.midi.data[0] = 0xB0 | param->channel;
+                 n.midi.data[1] = param->controller;
+-                n.midi.data[2] = param->asClapValue(value);
++                n.midi.data[2] = static_cast<uint8_t>(midiValue);
+                 break;
+             }
+
+@@ -352,8 +451,9 @@
+
+           Vst::ParamValue value;
+           int32 offset;
+-          if (k->getPoint(nums - 1, offset, value) == kResultOk)
++          for (decltype(nums) point = 0; point < nums; ++point)
+           {
++            if (k->getPoint(point, offset, value) != kResultOk) continue;
+             clap_multi_event_t n;
+             n.param.header.type = CLAP_EVENT_PARAM_VALUE;
+             n.param.header.flags = 0;
+@@ -378,6 +478,10 @@
+     }
+   }
+
++  // VST3 supplies parameter queues separately from its note event list. At
++  // the same sample, apply parameter/MIDI-controller values before notes.
++  // The index tie-breaker retains order within each original queue/list.
++  processInputEvents(_vstdata->inputEvents);
+   sortEventIndices();
+
+   bool doProcess = true;
+@@ -507,6 +611,7 @@
+           n.note.key = vstevent.noteOn.pitch;
+           _eventindices.push_back(_events.size());
+           _events.push_back(n);
++#if !CLAP_WRAPPER_DISABLE_NOTE_EXPRESSIONS
+           addToActiveNotes(&n.note);
+
+           // CLAP doesn't support note-on retuning but does support note expressions so
+@@ -533,6 +638,7 @@
+             _eventindices.push_back(_events.size());
+             _events.push_back(n);
+           }
++#endif
+         }
+         if (vstevent.type == Vst::Event::kNoteOffEvent)
+         {
+@@ -571,6 +677,7 @@
+             // there are no other event types yet
+           }
+         }
++#if !CLAP_WRAPPER_DISABLE_NOTE_EXPRESSIONS
+         if (_supportsPolyPressure && vstevent.type == Vst::Event::kPolyPressureEvent)
+         {
+           clap_multi_event_t n;
+@@ -643,6 +750,7 @@
+             }
+           }
+         }
++#endif
+       }
+     }
+   }
+--- a/src/detail/vst3/parameter.cpp
++++ b/src/detail/vst3/parameter.cpp
+@@ -123,14 +123,16 @@
+   v.defaultNormalizedValue = (info->default_value - info->min_value) / param_range;
+   if ((info->flags & CLAP_PARAM_IS_STEPPED) || (info->flags & CLAP_PARAM_IS_ENUM))
+   {
+-    auto steps = param_range + 1;
++    // VST3 counts intervals, not values: a min..max range has max-min steps.
++    // Match the normalized default and the existing plain-value conversions.
++    auto steps = param_range;
+     v.stepCount = steps;
+   }
+   else
+     v.stepCount = 0;
+
+   auto result = new Vst3Parameter(v, info);
+-  result->addRef();  // ParameterContainer doesn't add the ref -> but we don't have copies
++  // ParameterContainer adopts the new object's initial reference.
+   return result;
+ }
+
+@@ -178,6 +180,6 @@
+   }
+
+   auto result = new Vst3Parameter(v, bus, channel, cc);
+-  result->addRef();  // ParameterContainer doesn't add the ref -> but we don't have copies
++  // ParameterContainer adopts the new object's initial reference.
+   return result;
+ }
+--- a/src/wrapasvst3.cpp
++++ b/src/wrapasvst3.cpp
+@@ -11,6 +11,7 @@
+ #include "detail/clap/fsutil.h"
+ #include <locale>
+ #include <sstream>
++#include <algorithm>
+
+ #if WIN
+ #include <tchar.h>
+@@ -126,6 +127,36 @@
+   }
+   auto thisFn = _plugin->AlwaysAudioThread();
+
++  if (!_processAdapter->acceptsProcessData(data))
++  {
++    // The block has not reached the CLAP plugin. Do not expose stale output
++    // or partially apply automation/notes when the bounded event store fills.
++    if (data.outputs && data.numSamples > 0)
++    {
++      for (int32 bus = 0; bus < data.numOutputs; ++bus)
++      {
++        auto& output = data.outputs[bus];
++        for (int32 channel = 0; channel < output.numChannels; ++channel)
++        {
++          if (data.symbolicSampleSize == Vst::kSample32 && output.channelBuffers32 &&
++              output.channelBuffers32[channel])
++            std::fill_n(output.channelBuffers32[channel], data.numSamples, 0.0f);
++          else if (data.symbolicSampleSize == Vst::kSample64 && output.channelBuffers64 &&
++                   output.channelBuffers64[channel])
++            std::fill_n(output.channelBuffers64[channel], data.numSamples, 0.0);
++        }
++        output.silenceFlags = output.numChannels >= 64 ? ~uint64_t{0} :
++            (output.numChannels > 0 ? (uint64_t{1} << output.numChannels) - 1 : 0);
++      }
++    }
++    return kResultFalse;
++  }
++
++  if (data.outputs)
++  {
++    for (int32 bus = 0; bus < data.numOutputs; ++bus)
++      data.outputs[bus].silenceFlags = 0;
++  }
+   this->_processAdapter->process(data);
+   return kResultOk;
+ }
+@@ -633,6 +664,11 @@
+     _numMidiChannels = _vst3specifics->getNumMIDIChannels(_plugin->_plugin, 0);
+     _expressionmap = _vst3specifics->supportedNoteExpressions(_plugin->_plugin);
+   }
++#if CLAP_WRAPPER_DISABLE_NOTE_EXPRESSIONS
++  // SHELLOOP does not implement note expressions. Do not advertise them or
++  // retain wrapper-only note records that the plugin can never retire.
++  _expressionmap = 0;
++#endif
+ }
+
+ bool ClapAsVst3::checkMIDIDialectSupport()

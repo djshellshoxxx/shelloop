@@ -72,6 +72,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/link-libraries.txt" "${{libraries}}")
             configured = root / 'build'
             result = subprocess.run([
                 'cmake', '-S', str(root), '-B', str(configured),
+                '-DBUILD_TESTING=OFF',
                 f'-DFETCHCONTENT_SOURCE_DIR_CLAP-WRAPPER={wrapper}',
                 f'-DRUST_TARGET_DIR={rust}',
             ], capture_output=True, text=True)

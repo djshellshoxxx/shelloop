@@ -39,4 +39,4 @@ Implemented in `src/modulation/` (`model`, `compile`, `runtime`, plus `command` 
 * **Orphans**: unknown source/destination names fail validation on load rather than being preserved as disabled routes; nothing is ever silently retargeted.
 * **Tempo**: tempo-synced LFOs use the project BPM given at engine construction.
 * **Plugin**: CLAP parameters 15–22 expose LFO 1, five fixed depths and a brightness macro; the VST3 wrapper inherits them. A full 8-route editor is a standalone feature.
-* **Not verified**: DAW automation and VST3 validator runs on real hosts (CI covers factory loading only).
+* **Verification**: Native SDK host automation regressions and independent Steinberg SDK validator runs have passed locally on Linux for the patched VST3 module. The shared CI/release build path now requires native SDK host tests as well as the loader/factory smoke check. Matching-OS CI results for the final candidate remain pending; real DAW automation and hardware acceptance remain NOT RUN. Exact candidate and platform evidence is tracked in [OPEN-ITEMS.md](../OPEN-ITEMS.md).
